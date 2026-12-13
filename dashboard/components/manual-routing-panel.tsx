@@ -263,7 +263,7 @@ export function ManualRoutingPanel({
                 >
                   Next proxy <ChevronRight aria-hidden />
                 </Button>
-                <div className="min-w-56 flex-1 space-y-1.5 sm:max-w-xs">
+                <div className="w-full space-y-1.5 sm:w-auto sm:min-w-56 sm:flex-1 sm:max-w-xs">
                   <Select
                     value={selected}
                     onValueChange={(v) => {

@@ -75,7 +75,10 @@ const DEFAULT_POOL_FORM: CreatePoolRequest = {
   health_check_cron: "*/30 * * * *",
   health_check_enabled: true,
   auto_sync: true,
-  sync_mode: "auto",
+  // Manual membership by default: pools created here are usually filled
+  // by hand (Add proxies), and auto-sync from filters would drop those.
+  // Users who want filter-based pools can switch it back in the form.
+  sync_mode: "manual",
   enabled: true,
   isp_filters: [],
   tag_filters: [],
@@ -309,6 +312,9 @@ function PoolsPage() {
         const created = await api.createPool(form)
         toast.success("Pool created")
         selectPool(created.id)
+        loadDetail(created.id)
+        // Straight into adding members: a fresh pool is usually empty.
+        openPicker()
       }
       setDialogOpen(false)
       loadAll()
@@ -461,6 +467,44 @@ function PoolsPage() {
     }
   }
 
+  // Adds every proxy matching the current search (all pages) in one
+  // call — the picker list itself only shows the first page. The
+  // backend insert is idempotent, so already-member proxies are fine.
+  const handleAddAllProxies = async () => {
+    if (!selectedPool) return
+    setAddingProxies(true)
+    try {
+      const ids: number[] = []
+      let page = 1
+      let total = Infinity
+      while (ids.length < total) {
+        const res = await api.getProxies({ page, limit: 100, search: pickerSearch.trim() || undefined })
+        total = res.pagination.total
+        for (const p of res.proxies) ids.push(p.id)
+        if (res.proxies.length === 0) break
+        page++
+      }
+      if (ids.length === 0) {
+        toast.error("No proxies to add")
+        return
+      }
+      const res = await api.addPoolProxies(selectedPool.id, ids)
+      toast.success(`Added ${res.added} proxies`)
+      setPickerOpen(false)
+      loadDetail(selectedPool.id)
+      loadAll()
+    } catch {
+      toast.error("Failed to add proxies")
+    } finally {
+      setAddingProxies(false)
+    }
+  }
+
+  const selectShownInPicker = () => {
+    const shownIds = pickerResults.filter((p) => !poolProxies.some((pp) => pp.proxy_id === p.id)).map((p) => p.id)
+    setPickerSelected((prev) => Array.from(new Set([...prev, ...shownIds])))
+  }
+
   const handleRemoveProxyFromPool = async (proxyId: number) => {
     if (!selectedPool) return
     try {
@@ -544,7 +588,7 @@ function PoolsPage() {
         title="Pools"
         description="Named groups of proxies with their own filters and rotation. Users are routed through pools; a pool with no active proxy hands over to the next fallback."
       >
-        <Button onClick={openCreate}>New pool</Button>
+        <Button onClick={openCreate}>Create pool</Button>
       </PageHeader>
 
       <TabStrip
@@ -576,8 +620,35 @@ function PoolsPage() {
             ]}
           />
 
+          {pools.length > 0 && (
+            <div className="border-border flex flex-wrap items-end gap-3 border-b px-4 py-3 md:px-6">
+              <div className="space-y-1.5">
+                <Label htmlFor="pool-select">Pool</Label>
+                <Select value={selectedId ? String(selectedId) : ""} onValueChange={(v) => selectPool(parseInt(v, 10))}>
+                  <SelectTrigger id="pool-select" className="w-64">
+                    <SelectValue placeholder="Select a pool…" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {pools.map((p) => (
+                      <SelectItem key={p.id} value={String(p.id)}>
+                        {p.name}
+                        {p.routing_mode === "manual" ? " · manual" : ""}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <p className="text-muted-foreground pb-1 text-[0.75rem] leading-4">Pick a pool to see its members and manual routing below.</p>
+            </div>
+          )}
+
           {pools.length === 0 ? (
-            <EmptyLine>No pools yet. Create one from filters, or pick locations under Geo distribution.</EmptyLine>
+            <div className="space-y-3 px-4 py-3">
+              <EmptyLine>No pools yet. Create one, or pick locations under Geo distribution.</EmptyLine>
+              <div className="text-center">
+                <Button onClick={openCreate}>Create pool</Button>
+              </div>
+            </div>
           ) : (
             <div className="grid lg:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
               {/* List */}
@@ -657,6 +728,8 @@ function PoolsPage() {
                       </div>
                     </div>
 
+                    <ManualRoutingPanel key={selectedPool.id} pool={selectedPool} onChanged={loadAll} />
+
                     <div className="border-border border-b px-4 py-5 md:px-6">
                       <DefinitionList
                         columns={3}
@@ -724,8 +797,6 @@ function PoolsPage() {
                         </div>
                       )}
                     </div>
-
-                    <ManualRoutingPanel key={selectedPool.id} pool={selectedPool} onChanged={loadAll} />
 
                     {/* Members */}
                     <div className="border-border border-b px-4 py-5 md:px-6">
@@ -1031,6 +1102,19 @@ function PoolsPage() {
           </DialogHeader>
           <div className="space-y-3">
             <Input placeholder="Search by address" value={pickerSearch} onChange={(e) => setPickerSearch(e.target.value)} className="font-mono" />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-muted-foreground text-[0.75rem] leading-4">
+                {pickerSearch.trim() ? "Add all fetches every match for this search." : "Add all fetches the whole inventory."}
+              </p>
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" size="sm" onClick={selectShownInPicker} disabled={addingProxies || pickerLoading || pickerResults.length === 0}>
+                  Select all shown
+                </Button>
+                <Button type="button" size="sm" onClick={handleAddAllProxies} disabled={addingProxies || pickerLoading}>
+                  {addingProxies ? "Adding…" : "Add all proxies"}
+                </Button>
+              </div>
+            </div>
             <div className="border-border max-h-64 overflow-y-auto rounded-md border">
               {pickerLoading ? (
                 <p className="text-muted-foreground py-6 text-center">Loading…</p>
