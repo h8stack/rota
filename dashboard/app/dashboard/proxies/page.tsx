@@ -27,6 +27,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { Label } from "@/components/ui/label"
+import { Textarea } from "@/components/ui/textarea"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { PageHeader, Content, EmptyLine, LoadingLine } from "@/components/page-header"
 import { SearchInput, NativeSelect } from "@/components/controls"
@@ -58,6 +59,86 @@ const SORTS: { value: string; label: string; sort: string; order: "asc" | "desc"
 ]
 
 const URL_DEFAULTS = { page: "1", q: "", status: "", protocol: "", sort: "created_at", order: "desc" }
+
+// One parsed import line. `address` is always bare host:port with any
+// credentials stripped out into their own fields; `protocol` is null
+// for plain lines (the dialog's protocol then applies at import time).
+interface ParsedImportLine {
+  address: string
+  protocol: Protocol | null
+  username?: string
+  password?: string
+  masked: string
+}
+
+function maskedImportLine(address: string, username?: string, password?: string): string {
+  return [address, username, password ? "***" : undefined].filter(Boolean).join(":")
+}
+
+function validPort(port: string): boolean {
+  if (!/^\d+$/.test(port)) return false
+  const n = Number(port)
+  return n >= 1 && n <= 65535
+}
+
+// Parses one import line. Supported forms:
+//   ip:port
+//   ip:port:username
+//   ip:port:username:password   (password may contain colons)
+//   [ipv6]:port[:username[:password]]
+//   protocol://[username[:password]@]host:port
+// Returns null for lines that do not parse (callers skip them).
+function parseProxyImportLine(raw: string): ParsedImportLine | null {
+  const line = raw.trim()
+  if (!line || line.startsWith("#")) return null
+
+  if (line.includes("://")) {
+    try {
+      const u = new URL(line)
+      const protocol = u.protocol.replace(/:$/, "").toLowerCase()
+      if (!(PROTOCOLS as readonly string[]).includes(protocol)) return null
+      if (!u.hostname || !validPort(u.port)) return null
+      const host = u.hostname.includes(":") ? `[${u.hostname}]` : u.hostname
+      const address = `${host}:${u.port}`
+      const username = u.username ? decodeURIComponent(u.username) : undefined
+      const password = u.password ? decodeURIComponent(u.password) : undefined
+      return { address, protocol: protocol as Protocol, username, password, masked: maskedImportLine(address, username, password) }
+    } catch {
+      return null
+    }
+  }
+
+  let host: string
+  let port: string
+  let rest: string | undefined
+  const bracket = line.match(/^\[([^\]]+)]:(\d+)(?::(.*))?$/)
+  if (bracket) {
+    host = `[${bracket[1]}]`
+    port = bracket[2]
+    rest = bracket[3]
+  } else {
+    const parts = line.split(":")
+    if (parts.length < 2) return null
+    host = parts[0]
+    port = parts[1]
+    rest = parts.length > 2 ? line.slice(host.length + port.length + 2) : undefined
+  }
+  if (!host || /\s/.test(host) || !validPort(port)) return null
+
+  let username: string | undefined
+  let password: string | undefined
+  if (rest) {
+    const ci = rest.indexOf(":")
+    if (ci >= 0) {
+      username = rest.slice(0, ci) || undefined
+      password = rest.slice(ci + 1) || undefined
+    } else {
+      username = rest || undefined
+    }
+  }
+  const address = `${host}:${port}`
+  return { address, protocol: null, username, password, masked: maskedImportLine(address, username, password) }
+}
 
 function ProtocolSelect({
   value,
@@ -123,7 +204,8 @@ function ProxiesPage() {
   const [importProtocol, setImportProtocol] = React.useState<Protocol>("http")
   const [importUsername, setImportUsername] = React.useState("")
   const [importPassword, setImportPassword] = React.useState("")
-  const [parsedProxies, setParsedProxies] = React.useState<string[]>([])
+  const [parsedProxies, setParsedProxies] = React.useState<ParsedImportLine[]>([])
+  const [importText, setImportText] = React.useState("")
   const [isImporting, setIsImporting] = React.useState(false)
   const [importProgress, setImportProgress] = React.useState({ current: 0, total: 0, success: 0, failed: 0, skipped: 0 })
   const [importResults, setImportResults] = React.useState<Array<{ address: string; status: string; error?: string }>>([])
@@ -353,16 +435,12 @@ function ProxiesPage() {
     const reader = new FileReader()
     reader.onload = (e) => {
       const text = e.target?.result as string
-      const lines = text
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0)
-        .filter((line) => {
-          const parts = line.split(":")
-          return parts.length >= 2 && parts[1].match(/^\d+$/)
-        })
+      const lines = text.split("\n").map(parseProxyImportLine).filter((p): p is ParsedImportLine => p !== null)
       setParsedProxies(lines)
       setImportFile(file)
+      if (lines.length === 0) {
+        toast.error("No valid proxy lines found", "Expected ip:port, ip:port:username:password, or protocol://[user:pass@]host:port per line")
+      }
     }
     reader.onerror = () => toast.error("Failed to read file")
     reader.readAsText(file)
@@ -388,13 +466,16 @@ function ProxiesPage() {
     let skipped = 0
 
     for (let i = 0; i < parsedProxies.length; i++) {
-      const address = parsedProxies[i]
+      const parsed = parsedProxies[i]
+      const address = parsed.address
       try {
         await api.addProxy({
           address,
-          protocol: importProtocol,
-          username: importUsername || undefined,
-          password: importPassword || undefined,
+          // Per-line protocol/credentials win; the dialog fields are
+          // only defaults for lines that don't carry their own.
+          protocol: parsed.protocol ?? importProtocol,
+          username: parsed.username ?? (importUsername || undefined),
+          password: parsed.password ?? (importPassword || undefined),
         })
         success++
         results.push({ address, status: "success" })
@@ -416,9 +497,20 @@ function ProxiesPage() {
     setTimeout(refresh, 500)
   }
 
+  const handleImportText = () => {
+    const lines = importText.split("\n").map(parseProxyImportLine).filter((p): p is ParsedImportLine => p !== null)
+    if (lines.length === 0) {
+      toast.error("No valid proxy lines found", "Expected ip:port, ip:port:username:password, or protocol://[user:pass@]host:port per line")
+      return
+    }
+    setParsedProxies(lines)
+    setImportFile(new File([importText], "pasted-proxies.txt"))
+  }
+
   const resetImport = () => {
     setImportFile(null)
     setParsedProxies([])
+    setImportText("")
     setImportProtocol("http")
     setImportUsername("")
     setImportPassword("")
@@ -724,37 +816,57 @@ function ProxiesPage() {
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[32rem]">
           <DialogHeader>
             <DialogTitle>Import proxies from .txt</DialogTitle>
-            <DialogDescription>One proxy per line as ip:port. Lines that do not parse are skipped before anything is sent.</DialogDescription>
+            <DialogDescription>One proxy per line: ip:port, ip:port:username:password, or protocol://[user:pass@]host:port. Lines that do not parse are skipped before anything is sent.</DialogDescription>
           </DialogHeader>
 
           {!importFile ? (
-            <div
-              className={cn(
-                "border-border grid cursor-pointer place-items-center rounded-md border border-dashed px-6 py-10 text-center transition-colors",
-                isDragging ? "bg-accent" : "hover:bg-accent/50"
-              )}
-              onDragOver={(e) => {
-                e.preventDefault()
-                setIsDragging(true)
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={handleDrop}
-              onClick={() => {
-                const input = document.createElement("input")
-                input.type = "file"
-                input.accept = ".txt"
-                input.onchange = (e) => {
-                  const file = (e.target as HTMLInputElement).files?.[0]
-                  if (file) handleFileUpload(file)
-                }
-                input.click()
-              }}
-              role="button"
-              tabIndex={0}
-            >
-              <FileText className="text-muted-foreground size-5" aria-hidden />
-              <p className="mt-3 font-medium">Drop a .txt file here, or click to choose</p>
-              <p className="text-muted-foreground mt-1">ip:port, one per line</p>
+            <div className="space-y-4">
+              <div
+                className={cn(
+                  "border-border grid cursor-pointer place-items-center rounded-md border border-dashed px-6 py-10 text-center transition-colors",
+                  isDragging ? "bg-accent" : "hover:bg-accent/50"
+                )}
+                onDragOver={(e) => {
+                  e.preventDefault()
+                  setIsDragging(true)
+                }}
+                onDragLeave={() => setIsDragging(false)}
+                onDrop={handleDrop}
+                onClick={() => {
+                  const input = document.createElement("input")
+                  input.type = "file"
+                  input.accept = ".txt"
+                  input.onchange = (e) => {
+                    const file = (e.target as HTMLInputElement).files?.[0]
+                    if (file) handleFileUpload(file)
+                  }
+                  input.click()
+                }}
+                role="button"
+                tabIndex={0}
+              >
+                <FileText className="text-muted-foreground size-5" aria-hidden />
+                <p className="mt-3 font-medium">Drop a .txt file here, or click to choose</p>
+                <p className="text-muted-foreground mt-1">ip:port[:username[:password]], one per line</p>
+              </div>
+
+              <div className="space-y-1.5">
+                <Label htmlFor="import-text">Or paste proxies</Label>
+                <Textarea
+                  id="import-text"
+                  rows={5}
+                  className="font-mono text-[0.8125rem]"
+                  placeholder={"1.2.3.4:8080\n5.6.7.8:3128:myuser:mypass\nhttp://user:pass@host:1080"}
+                  value={importText}
+                  onChange={(e) => setImportText(e.target.value)}
+                />
+                <p className="text-muted-foreground text-[0.6875rem] leading-4">
+                  Per-line credentials win over the username/password fields below; lines without credentials use those fields.
+                </p>
+                <Button type="button" variant="outline" size="sm" onClick={handleImportText} disabled={!importText.trim()}>
+                  Use pasted text
+                </Button>
+              </div>
             </div>
           ) : (
             <div className="space-y-4">
@@ -766,7 +878,7 @@ function ProxiesPage() {
                   </p>
                 </div>
                 {!isImporting && !importDone && (
-                  <button type="button" className="text-muted-foreground hover:text-foreground font-medium" onClick={() => { setImportFile(null); setParsedProxies([]) }}>
+                  <button type="button" className="text-muted-foreground hover:text-foreground font-medium" onClick={() => { setImportFile(null); setParsedProxies([]); setImportText("") }}>
                     Change file
                   </button>
                 )}
@@ -778,7 +890,7 @@ function ProxiesPage() {
                     <p className="label mb-1.5">Preview</p>
                     <div className="border-border max-h-28 overflow-y-auto rounded-md border px-2.5 py-2 font-mono text-[0.75rem] leading-5">
                       {parsedProxies.slice(0, 10).map((p, i) => (
-                        <div key={i} className="text-muted-foreground">{p}</div>
+                        <div key={i} className="text-muted-foreground">{p.masked}</div>
                       ))}
                       {parsedProxies.length > 10 && <div className="text-muted-foreground">… and {count(parsedProxies.length - 10)} more</div>}
                     </div>
