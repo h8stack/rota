@@ -96,8 +96,11 @@ func (h *UpstreamProxyHandler) HandleHTTPRequest(w http.ResponseWriter, r *http.
 	h.removeHopByHopHeaders(r)
 
 	// --- Pool-aware path: if a PoolChain was attached by UserAuthMiddleware, use it ---
+	// An authenticated user with no pools at all resolves to an empty
+	// chain; that falls through to global rotation below, matching the
+	// "without a pool it rotates over the whole inventory" behaviour.
 	reqCtx := r.Context()
-	if chain, ok := reqCtx.Value(UserChainContextKey).(*PoolChain); ok && chain != nil {
+	if chain, ok := reqCtx.Value(UserChainContextKey).(*PoolChain); ok && chain.HasSelectors() {
 		resp, proxyID, err := chain.SendWithRetry(r, reqCtx, h.getSettings(), h.logger)
 		duration := int(time.Since(startTime).Milliseconds())
 		if proxyID > 0 {
@@ -185,7 +188,7 @@ func (h *UpstreamProxyHandler) HandleConnectRequest(w http.ResponseWriter, r *ht
 	var err error
 
 	reqCtx := r.Context()
-	if chain, ok := reqCtx.Value(UserChainContextKey).(*PoolChain); ok && chain != nil {
+	if chain, ok := reqCtx.Value(UserChainContextKey).(*PoolChain); ok && chain.HasSelectors() {
 		upstreamConn, proxyID, poolID, err = chain.ConnectWithRetry(host, reqCtx, h.getSettings(), h.logger)
 	} else {
 		upstreamConn, proxyID, err = h.connectThroughProxy(host, reqCtx)

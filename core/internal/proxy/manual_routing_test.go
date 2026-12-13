@@ -485,6 +485,38 @@ func TestHandleConnectRegistersTunnelAndTerminates(t *testing.T) {
 	}
 }
 
+type fakeGlobalSelector struct{ p *models.Proxy }
+
+func (f fakeGlobalSelector) Select(_ context.Context) (*models.Proxy, error) { return f.p, nil }
+func (f fakeGlobalSelector) Refresh(_ context.Context) error                  { return nil }
+
+// An authenticated user with no pools resolves to an empty chain; the
+// handler must fall through to the global selector (whole-inventory
+// rotation) instead of failing every request through the empty chain.
+func TestHandlerEmptyChainFallsBackToGlobal(t *testing.T) {
+	addr, _ := startMockUpstream(t, "global")
+	// ID 0 keeps the handler's post-response recording (proxyID > 0)
+	// out of this test, which has no tracker/DB.
+	globalProxy := &models.Proxy{ID: 0, Address: addr, Protocol: "http", Status: "active"}
+	handler := &UpstreamProxyHandler{
+		selector: fakeGlobalSelector{p: globalProxy},
+		settings: &models.RotationSettings{Timeout: 5},
+		logger:   logger.New("error"),
+	}
+
+	emptyChain := testChain() // no selectors: user with no pools
+	if emptyChain.HasSelectors() {
+		t.Fatal("empty chain must report no selectors")
+	}
+	req := proxyRequest(t)
+	ctx := context.WithValue(req.Context(), UserChainContextKey, emptyChain)
+	rec := httptest.NewRecorder()
+	handler.HandleHTTPRequest(rec, req.WithContext(ctx))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "upstream-global") {
+		t.Fatalf("empty-chain request: code=%d body=%q, want global selector upstream", rec.Code, rec.Body.String())
+	}
+}
+
 func TestConnectionRegistryScopedTermination(t *testing.T) {
 	registry := NewConnectionRegistry()
 

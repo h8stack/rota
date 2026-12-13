@@ -59,6 +59,14 @@ func NewPoolChain(db *database.DB, pools []models.ProxyPool, maxRetry int, log *
 	}
 }
 
+// HasSelectors reports whether the chain has at least one pool. A user
+// with no main/fallback pools resolves to an empty chain; the handler
+// treats that as "no pool configured" and uses global rotation (the
+// behaviour the Users page promises) instead of failing every request.
+func (c *PoolChain) HasSelectors() bool {
+	return c != nil && len(c.selectors) > 0
+}
+
 // RefreshPool reloads only the selector(s) for poolID (used to push a
 // manual-routing switch into live per-user chains immediately instead
 // of waiting for the periodic refresh). Returns true if a matching
