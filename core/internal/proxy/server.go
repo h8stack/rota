@@ -85,6 +85,7 @@ type Server struct {
 	rateLimitMw    *RateLimitMiddleware
 	proxyRepo      *repository.ProxyRepository
 	settingsRepo   *repository.SettingsRepository
+	registry       *ConnectionRegistry
 	refreshTicker  *time.Ticker
 	cleanupTicker  *time.Ticker
 	stopChan       chan struct{}
@@ -128,12 +129,18 @@ func New(
 	// Create upstream proxy handler
 	handler := NewUpstreamProxyHandler(selector, tracker, &settings.Rotation, log)
 
+	// CONNECT tunnels are tracked per routing scope so manual switches
+	// can force-disconnect one pool's tunnels without affecting others.
+	registry := NewConnectionRegistry()
+	handler.SetConnectionRegistry(registry)
+
 	// Create middlewares
 	authMiddleware := NewAuthMiddleware(settings.Authentication)
 	rateLimitMw := NewRateLimitMiddleware(settings.RateLimit)
 
 	// Create user-aware auth middleware (pool-based routing)
 	userAuthMw := NewUserAuthMiddleware(userRepo, poolRepo, db, authMiddleware, &settings.Rotation, log)
+	userAuthMw.SetConnectionRegistry(registry)
 
 	// Create the proxy router
 	router := &proxyRouter{
@@ -165,6 +172,7 @@ func New(
 		rateLimitMw:    rateLimitMw,
 		proxyRepo:      proxyRepo,
 		settingsRepo:   settingsRepo,
+		registry:       registry,
 		stopChan:       make(chan struct{}),
 	}
 
@@ -256,6 +264,28 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 
 	return s.server.Shutdown(ctx)
+}
+
+// RefreshPoolSelectors reloads one pool's selector in every cached
+// per-user chain. Called by the API after a manual-routing switch so
+// new connections use the new pinned upstream immediately. Selector
+// refresh errors are logged by the chain; the database change is
+// already committed and the periodic refresh converges regardless.
+func (s *Server) RefreshPoolSelectors(ctx context.Context, poolID int) error {
+	if s.userAuthMw != nil {
+		s.userAuthMw.RefreshPool(ctx, poolID)
+	}
+	return nil
+}
+
+// TerminatePoolConnections closes live CONNECT tunnels belonging to
+// one pool scope (manual force-disconnect). Returns the count closed.
+// Other pools' and the global path's tunnels are untouched.
+func (s *Server) TerminatePoolConnections(poolID int) int {
+	if s.registry == nil {
+		return 0
+	}
+	return s.registry.TerminateScope(poolID)
 }
 
 // ReloadSettings reloads settings from database and updates components

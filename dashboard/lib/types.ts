@@ -276,6 +276,9 @@ export interface ProxyPool {
   region_name?: string
   city_name?: string
   rotation_method: "roundrobin" | "random" | "stick"
+  routing_mode: "automatic" | "manual"
+  manual_active_proxy_id?: number
+  manual_force_disconnect?: boolean
   stick_count: number
   health_check_url: string
   health_check_cron: string
@@ -329,6 +332,33 @@ export interface PoolProxy {
   avg_response_time: number
   last_check?: string
   added_at: string
+}
+
+// ── Manual Routing ─────────────────────────────────────────────────────────
+// Per-pool automatic/manual routing state (see core ManualRoutingState).
+// ActiveProxy is a PoolProxy, so it never carries upstream credentials.
+export interface ManualRoutingState {
+  pool_id: number
+  routing_mode: "automatic" | "manual"
+  automatic_method: string
+  manual_active_proxy_id?: number
+  manual_force_disconnect: boolean
+  active_proxy?: PoolProxy | null
+  active_available: boolean
+}
+
+export interface ManualRoutingResponse extends ManualRoutingState {
+  terminated_connections: number
+}
+
+export interface SetRoutingModeRequest {
+  mode: "automatic" | "manual"
+  force_disconnect?: boolean
+}
+
+export interface ManualSwitchRequest {
+  proxy_id?: number
+  force_disconnect?: boolean
 }
 
 export interface GeoSummaryItem {

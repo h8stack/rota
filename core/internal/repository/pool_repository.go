@@ -31,7 +31,8 @@ const poolColumns = `
 	pp.country_code, pp.region_name, pp.city_name,
 	pp.rotation_method, pp.stick_count,
 	pp.health_check_url, pp.health_check_cron, pp.health_check_enabled,
-	pp.auto_sync, COALESCE(pp.sync_mode,'auto') AS sync_mode, pp.enabled,
+	pp.auto_sync, COALESCE(pp.sync_mode,'auto') AS sync_mode,
+	COALESCE(pp.routing_mode,'automatic') AS routing_mode, pp.manual_active_proxy_id, COALESCE(pp.manual_force_disconnect,false) AS manual_force_disconnect, pp.enabled,
 	pp.created_at, pp.updated_at
 `
 
@@ -44,7 +45,7 @@ func scanPool(row interface {
 		&pool.CountryCode, &pool.RegionName, &pool.CityName,
 		&pool.RotationMethod, &pool.StickCount,
 		&pool.HealthCheckURL, &pool.HealthCheckCron, &pool.HealthCheckEnabled,
-		&pool.AutoSync, &pool.SyncMode, &pool.Enabled,
+		&pool.AutoSync, &pool.SyncMode, &pool.RoutingMode, &pool.ManualActiveProxyID, &pool.ManualForceDisconnect, &pool.Enabled,
 		&pool.CreatedAt, &pool.UpdatedAt,
 	)
 }
@@ -77,7 +78,7 @@ func (r *PoolRepository) List(ctx context.Context) ([]models.ProxyPool, error) {
 			&pool.CountryCode, &pool.RegionName, &pool.CityName,
 			&pool.RotationMethod, &pool.StickCount,
 			&pool.HealthCheckURL, &pool.HealthCheckCron, &pool.HealthCheckEnabled,
-			&pool.AutoSync, &pool.SyncMode, &pool.Enabled,
+			&pool.AutoSync, &pool.SyncMode, &pool.RoutingMode, &pool.ManualActiveProxyID, &pool.ManualForceDisconnect, &pool.Enabled,
 			&pool.CreatedAt, &pool.UpdatedAt,
 			&pool.TotalProxies, &pool.ActiveProxies, &pool.FailedProxies,
 		)
@@ -112,7 +113,7 @@ func (r *PoolRepository) GetByID(ctx context.Context, id int) (*models.ProxyPool
 		&pool.CountryCode, &pool.RegionName, &pool.CityName,
 		&pool.RotationMethod, &pool.StickCount,
 		&pool.HealthCheckURL, &pool.HealthCheckCron, &pool.HealthCheckEnabled,
-		&pool.AutoSync, &pool.SyncMode, &pool.Enabled,
+		&pool.AutoSync, &pool.SyncMode, &pool.RoutingMode, &pool.ManualActiveProxyID, &pool.ManualForceDisconnect, &pool.Enabled,
 		&pool.CreatedAt, &pool.UpdatedAt,
 		&pool.TotalProxies, &pool.ActiveProxies, &pool.FailedProxies,
 	)
@@ -135,7 +136,7 @@ func (r *PoolRepository) Create(ctx context.Context, req models.CreatePoolReques
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
 		RETURNING id, name, description, country_code, region_name, city_name,
 		          rotation_method, stick_count, health_check_url, health_check_cron,
-		          health_check_enabled, auto_sync, COALESCE(sync_mode,'auto'), enabled, created_at, updated_at
+		          health_check_enabled, auto_sync, COALESCE(sync_mode,'auto'), COALESCE(routing_mode,'automatic'), manual_active_proxy_id, COALESCE(manual_force_disconnect,false), enabled, created_at, updated_at
 	`
 	hcURL := req.HealthCheckURL
 	if hcURL == "" {
@@ -164,7 +165,7 @@ func (r *PoolRepository) Create(ctx context.Context, req models.CreatePoolReques
 		&pool.CountryCode, &pool.RegionName, &pool.CityName,
 		&pool.RotationMethod, &pool.StickCount,
 		&pool.HealthCheckURL, &pool.HealthCheckCron, &pool.HealthCheckEnabled,
-		&pool.AutoSync, &pool.SyncMode, &pool.Enabled,
+		&pool.AutoSync, &pool.SyncMode, &pool.RoutingMode, &pool.ManualActiveProxyID, &pool.ManualForceDisconnect, &pool.Enabled,
 		&pool.CreatedAt, &pool.UpdatedAt,
 	)
 	if err != nil {
@@ -194,7 +195,7 @@ func (r *PoolRepository) Update(ctx context.Context, id int, req models.UpdatePo
 		WHERE id = $14
 		RETURNING id, name, description, country_code, region_name, city_name,
 		          rotation_method, stick_count, health_check_url, health_check_cron,
-		          health_check_enabled, auto_sync, COALESCE(sync_mode,'auto'), enabled, created_at, updated_at
+		          health_check_enabled, auto_sync, COALESCE(sync_mode,'auto'), COALESCE(routing_mode,'automatic'), manual_active_proxy_id, COALESCE(manual_force_disconnect,false), enabled, created_at, updated_at
 	`
 	var pool models.ProxyPool
 	err := r.db.Pool.QueryRow(ctx, query,
@@ -206,7 +207,7 @@ func (r *PoolRepository) Update(ctx context.Context, id int, req models.UpdatePo
 		&pool.CountryCode, &pool.RegionName, &pool.CityName,
 		&pool.RotationMethod, &pool.StickCount,
 		&pool.HealthCheckURL, &pool.HealthCheckCron, &pool.HealthCheckEnabled,
-		&pool.AutoSync, &pool.SyncMode, &pool.Enabled,
+		&pool.AutoSync, &pool.SyncMode, &pool.RoutingMode, &pool.ManualActiveProxyID, &pool.ManualForceDisconnect, &pool.Enabled,
 		&pool.CreatedAt, &pool.UpdatedAt,
 	)
 	if err == pgx.ErrNoRows {
@@ -605,7 +606,7 @@ func (r *PoolRepository) GetAllEnabledWithHC(ctx context.Context) ([]models.Prox
 	query := `
 		SELECT id, name, description, country_code, region_name, city_name,
 		       rotation_method, stick_count, health_check_url, health_check_cron,
-		       health_check_enabled, auto_sync, COALESCE(sync_mode,'auto'), enabled, created_at, updated_at
+		       health_check_enabled, auto_sync, COALESCE(sync_mode,'auto'), COALESCE(routing_mode,'automatic'), manual_active_proxy_id, COALESCE(manual_force_disconnect,false), enabled, created_at, updated_at
 		FROM proxy_pools
 		WHERE enabled = true AND health_check_enabled = true
 	`
@@ -623,7 +624,7 @@ func (r *PoolRepository) GetAllEnabledWithHC(ctx context.Context) ([]models.Prox
 			&pool.CountryCode, &pool.RegionName, &pool.CityName,
 			&pool.RotationMethod, &pool.StickCount,
 			&pool.HealthCheckURL, &pool.HealthCheckCron, &pool.HealthCheckEnabled,
-			&pool.AutoSync, &pool.SyncMode, &pool.Enabled,
+			&pool.AutoSync, &pool.SyncMode, &pool.RoutingMode, &pool.ManualActiveProxyID, &pool.ManualForceDisconnect, &pool.Enabled,
 			&pool.CreatedAt, &pool.UpdatedAt,
 		)
 		if err != nil {
@@ -1120,7 +1121,7 @@ func (r *PoolRepository) GetByName(ctx context.Context, name string) (*models.Pr
 		&pool.CountryCode, &pool.RegionName, &pool.CityName,
 		&pool.RotationMethod, &pool.StickCount,
 		&pool.HealthCheckURL, &pool.HealthCheckCron, &pool.HealthCheckEnabled,
-		&pool.AutoSync, &pool.SyncMode, &pool.Enabled,
+		&pool.AutoSync, &pool.SyncMode, &pool.RoutingMode, &pool.ManualActiveProxyID, &pool.ManualForceDisconnect, &pool.Enabled,
 		&pool.CreatedAt, &pool.UpdatedAt,
 		&pool.TotalProxies, &pool.ActiveProxies, &pool.FailedProxies,
 	)

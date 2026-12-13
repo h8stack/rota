@@ -580,6 +580,23 @@ var migrations = []Migration{
 			ALTER TABLE proxy_sources DROP COLUMN IF EXISTS provider;
 		`,
 	},
+	{
+		Version:     28,
+		Description: "Add per-pool manual routing (routing_mode + pinned active proxy)",
+		Up: `
+			-- routing_mode: 'automatic' (existing rotation_method behaviour,
+			-- the default, so upgrades change nothing) | 'manual' (one pinned
+			-- upstream, changed only by explicit operator action).
+			ALTER TABLE proxy_pools ADD COLUMN IF NOT EXISTS routing_mode VARCHAR(10) NOT NULL DEFAULT 'automatic';
+			ALTER TABLE proxy_pools ADD COLUMN IF NOT EXISTS manual_active_proxy_id INTEGER REFERENCES proxies(id) ON DELETE SET NULL;
+			ALTER TABLE proxy_pools ADD COLUMN IF NOT EXISTS manual_force_disconnect BOOLEAN NOT NULL DEFAULT false;
+		`,
+		Down: `
+			ALTER TABLE proxy_pools DROP COLUMN IF EXISTS manual_force_disconnect;
+			ALTER TABLE proxy_pools DROP COLUMN IF EXISTS manual_active_proxy_id;
+			ALTER TABLE proxy_pools DROP COLUMN IF EXISTS routing_mode;
+		`,
+	},
 }
 
 // Migrate runs all pending migrations

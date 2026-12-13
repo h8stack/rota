@@ -17,7 +17,14 @@ type ProxyPool struct {
 	HealthCheckEnabled bool       `json:"health_check_enabled"`
 	AutoSync           bool       `json:"auto_sync"`
 	SyncMode           string     `json:"sync_mode"` // "auto" | "manual"
-	Enabled            bool       `json:"enabled"`
+	// RoutingMode ("automatic" | "manual") selects between the pool's
+	// rotation_method strategy and a single pinned upstream
+	// (ManualActiveProxyID). Defaults to "automatic" — pools created
+	// before manual routing existed are unaffected.
+	RoutingMode           string `json:"routing_mode"`
+	ManualActiveProxyID   *int   `json:"manual_active_proxy_id,omitempty"`
+	ManualForceDisconnect bool   `json:"manual_force_disconnect"`
+	Enabled               bool   `json:"enabled"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
 

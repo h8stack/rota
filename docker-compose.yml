@@ -1,3 +1,14 @@
+# Rota — Dokploy deployment
+#
+# Dokploy notes:
+#   - Only host-published port is 8888 (the proxy clients connect through).
+#     Caddy publishes nothing: add a domain in Dokploy for service
+#     `caddy` port 80 (HTTPS on) and let Dokploy's Traefik route to it
+#     over the external `dokploy-network` (matches the other apps on sg1).
+#   - Images: none prebuilt for core/dashboard — Dokploy builds them
+#     from ./core and ./dashboard (`build:` below) when the deployment
+#     is triggered. Trigger the deployment, then wait for that build
+#     to finish before judging the result; do not interrupt it midway.
 services:
   # Single entry point: serves the dashboard and proxies /api + /ws to the core.
   # Access everything at http://localhost (or your SITE_ADDRESS domain).
@@ -5,12 +16,15 @@ services:
     image: caddy:2-alpine
     container_name: rota-caddy
     restart: unless-stopped
-    ports:
-      - "${HTTP_PORT:-80}:80"
-      - "${HTTPS_PORT:-443}:443"
+    # No host ports in Dokploy: Traefik owns 80/443 on the host and routes
+    # the Dokploy domain to this container port over dokploy-network.
+    # (For plain local `docker compose up`, port-forward manually if you
+    # want the web UI on the host, e.g. add `- "8080:80"` via an override.)
+    expose:
+      - "80"
     environment:
-      # ":80" = plain HTTP on localhost. Set to a domain (e.g. rota.example.com)
-      # for automatic HTTPS in production.
+      # ":80" = plain HTTP behind Traefik/localhost. Set to a domain (e.g. rota.example.com)
+      # for automatic HTTPS in production when Caddy terminates TLS itself.
       - SITE_ADDRESS=${SITE_ADDRESS:-:80}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
@@ -18,6 +32,7 @@ services:
       - caddy-config:/config
     networks:
       - rota-network
+      - dokploy-network
     depends_on:
       rota-core:
         condition: service_healthy
@@ -35,12 +50,12 @@ services:
       # container layer and is lost on every recreate.
       - ./data:/app/data
     ports:
-      # The proxy itself is the product — keep it reachable on the host.
+      # The only exposed host port: the proxy clients connect through.
       # The REST API (8001) is internal only; reach it via Caddy at /api.
       # The container-side port must match PROXY_PORT (the core binds to it).
-      - "${PROXY_PORT:-8000}:${PROXY_PORT:-8000}"
+      - "${PROXY_PORT:-8888}:${PROXY_PORT:-8888}"
     environment:
-      - PROXY_PORT=${PROXY_PORT:-8000}
+      - PROXY_PORT=${PROXY_PORT:-8888}
       - API_PORT=8001
       - LOG_LEVEL=${LOG_LEVEL:-info}
       - DB_HOST=${DB_HOST:-timescaledb}
@@ -86,15 +101,14 @@ services:
       dockerfile: Dockerfile
       args:
         # Empty → the dashboard calls the API same-origin through Caddy.
-        # No rebuild needed when your host/domain changes.
         - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-}
-        - NEXT_PUBLIC_PROXY_PORT=${PROXY_PORT:-8000}
+        - NEXT_PUBLIC_PROXY_PORT=${PROXY_PORT:-8888}
     container_name: rota-dashboard
     restart: unless-stopped
     # No host port — the dashboard is served through Caddy.
     environment:
       - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-}
-      - NEXT_PUBLIC_PROXY_PORT=${PROXY_PORT:-8000}
+      - NEXT_PUBLIC_PROXY_PORT=${PROXY_PORT:-8888}
     networks:
       - rota-network
     depends_on:
@@ -134,3 +148,8 @@ volumes:
 networks:
   rota-network:
     driver: bridge
+  # Dokploy's Traefik network (pre-created by Dokploy on the host).
+  # For plain local docker compose use, create it once:
+  #   docker network create dokploy-network
+  dokploy-network:
+    external: true

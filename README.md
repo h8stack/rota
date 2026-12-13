@@ -78,7 +78,7 @@
 
 **🗂️ Pools**
 - Group proxies by geo, ISP substring or custom tags — mixed freely
-- Per-pool rotation: round-robin, random or sticky (N requests per IP)
+- Per-pool rotation: round-robin, random or sticky (N requests per IP) — or manual mode pinning one proxy you switch by hand (Next/Previous/select, see [Manual proxy switching](#manual-proxy-switching-per-pool))
 - Auto or manual membership sync; cron health checks with live progress
 - TXT / CSV export and webhook alerts (Slack, Telegram topics, anything)
 
@@ -490,6 +490,39 @@ http://username:password@your-proxy-host:8000
 </picture>
 
 If the main pool has no live IPs the request automatically cascades to the next fallback pool; each retry picks a fresh proxy and skips the ones that already failed.
+
+#### Manual proxy switching (per pool)
+
+A pool can also run in **manual mode**: exactly one of its proxies is pinned and every new connection from clients routed through that pool uses it — no rotation by request count, time, or health checks, and no silent fallback to another proxy or pool when the pinned one is down (requests fail until you switch by hand). The client endpoint (`http://username:password@host:8000`) never changes; only the outgoing upstream does. Automatic mode (the default, and what existing pools use) keeps the pool's rotation strategy untouched.
+
+Control it from **Pools → select a pool → Manual routing** (mode selector, active proxy with status/latency, Previous/Next, direct selection, force-disconnect toggle, copy gateway endpoint), or via the API:
+
+```bash
+# Current mode + pinned proxy (no upstream credentials are ever returned)
+curl -H "Authorization: Bearer $TOKEN" http://localhost/api/v1/pools/{id}/routing
+
+# Enable manual mode (pins the current/first pool proxy) / back to automatic
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode":"manual"}' http://localhost/api/v1/pools/{id}/routing/mode
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"mode":"automatic"}' http://localhost/api/v1/pools/{id}/routing/mode
+
+# Switch the pinned proxy (deterministic order by proxy id, circular).
+# Each operation also puts the pool in manual mode.
+curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost/api/v1/pools/{id}/routing/next
+curl -X POST -H "Authorization: Bearer $TOKEN" http://localhost/api/v1/pools/{id}/routing/previous
+curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"proxy_id":42}' http://localhost/api/v1/pools/{id}/routing/select
+```
+
+Operations accept an optional `{"force_disconnect": true}` override (the dashboard toggle persists the per-pool default). With force-disconnect on, switching terminates that pool's live CONNECT tunnels — other pools' and users' tunnels are untouched — so clients reconnect through the new upstream immediately; the response reports `terminated_connections`. Without it, existing tunnels keep running on the old upstream until they end naturally, while new connections use the new one. Plain HTTP requests select their upstream per request, so they switch immediately either way. There is also `POST /api/v1/pools/{id}/routing/disconnect` to terminate a pool's tunnels without switching.
+
+Notes and limits:
+
+- Manual state is **per pool**: users whose main pool it is share the pinned proxy; pools are fully independent of each other. It persists in the database (`routing_mode`, `manual_active_proxy_id`) across restarts, and switching back to automatic remembers the pin for when manual is re-enabled.
+- Manual mode is for authenticated pool routing. The global (no-pool) path stays automatic-only.
+- If the pinned proxy is deleted, its pin is cleared; if it is removed from the pool or marked failed, requests fail with a clear error and the dashboard shows it as unavailable — nothing switches behind your back. Automatic pools keep their existing retry/fallback behaviour. Next/Previous traverse **all** pool members by proxy id, including failed ones (their status is shown in the dashboard; a failed pin fails requests until you switch again).
+- Errors: `404` unknown pool, `409` switching an empty pool, `400` selecting a proxy that is not in the pool or an invalid mode.
 
 #### Exporting a user's working proxies
 

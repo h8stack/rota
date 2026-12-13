@@ -40,6 +40,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { GeoSelector } from "@/components/geo-selector"
+import { ManualRoutingPanel } from "@/components/manual-routing-panel"
 import { TagInput } from "@/components/tag-input"
 import { PageHeader, TabStrip, EmptyLine, LoadingLine } from "@/components/page-header"
 import { StatStrip } from "@/components/stat-strip"
@@ -601,6 +602,7 @@ function PoolsPage() {
                             <span className="flex min-w-0 items-center gap-2">
                               <span className="truncate font-medium">{pool.name}</span>
                               {!pool.enabled && <Tag>disabled</Tag>}
+                              {pool.routing_mode === "manual" && <Tag strong>manual</Tag>}
                             </span>
                             <span className="num shrink-0">
                               <span className="font-medium">{count(pool.active_proxies)}</span>
@@ -661,7 +663,10 @@ function PoolsPage() {
                         items={[
                           {
                             label: "Rotation",
-                            value: `${ROTATION_LABELS[selectedPool.rotation_method] || selectedPool.rotation_method}${selectedPool.rotation_method === "stick" ? ` · ${selectedPool.stick_count} requests` : ""}`,
+                            value:
+                              selectedPool.routing_mode === "manual"
+                                ? "Manual — pinned proxy"
+                                : `${ROTATION_LABELS[selectedPool.rotation_method] || selectedPool.rotation_method}${selectedPool.rotation_method === "stick" ? ` · ${selectedPool.stick_count} requests` : ""}`,
                           },
                           { label: "Membership", value: selectedPool.sync_mode === "manual" ? "Manual — never rebuilt" : selectedPool.auto_sync ? "Auto — rebuilt on import" : "Auto — sync by hand" },
                           { label: "Enabled", value: <OnOff on={selectedPool.enabled} onLabel="Yes" offLabel="No" /> },
@@ -719,6 +724,8 @@ function PoolsPage() {
                         </div>
                       )}
                     </div>
+
+                    <ManualRoutingPanel key={selectedPool.id} pool={selectedPool} onChanged={loadAll} />
 
                     {/* Members */}
                     <div className="border-border border-b px-4 py-5 md:px-6">

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -31,6 +32,17 @@ type PoolChain struct {
 	// error doesn't evict an otherwise-healthy proxy (AUD-11).
 	mu         sync.Mutex
 	failCounts map[int]int
+
+	// registry (optional) tracks CONNECT tunnels per pool from the
+	// moment the upstream dial succeeds, so a manual force-disconnect
+	// also catches tunnels still being established. The handler adds
+	// the client conn as a peer after hijack.
+	registry *ConnectionRegistry
+}
+
+// SetConnectionRegistry attaches the shared connection registry.
+func (c *PoolChain) SetConnectionRegistry(r *ConnectionRegistry) {
+	c.registry = r
 }
 
 // NewPoolChain builds a PoolChain from an ordered list of ProxyPool objects.
@@ -45,6 +57,25 @@ func NewPoolChain(db *database.DB, pools []models.ProxyPool, maxRetry int, log *
 		maxRetry:   maxRetry,
 		failCounts: make(map[int]int),
 	}
+}
+
+// RefreshPool reloads only the selector(s) for poolID (used to push a
+// manual-routing switch into live per-user chains immediately instead
+// of waiting for the periodic refresh). Returns true if a matching
+// selector was refreshed.
+func (c *PoolChain) RefreshPool(ctx context.Context, poolID int) bool {
+	refreshed := false
+	for _, sel := range c.selectors {
+		if sel.poolID != poolID {
+			continue
+		}
+		if err := sel.Refresh(ctx); err != nil {
+			c.logger.Warn("pool selector refresh after manual switch failed", "pool_id", poolID, "error", err)
+			continue
+		}
+		refreshed = true
+	}
+	return refreshed
 }
 
 // Refresh reloads all pool selectors (non-blocking goroutine).
@@ -64,24 +95,43 @@ func (c *PoolChain) Refresh(ctx context.Context) {
 }
 
 // pickProxy iterates through pool selectors until it finds an active proxy
-// that hasn't been tried yet. Returns (proxy, selectorIndex).
-func (c *PoolChain) pickProxy(ctx context.Context, tried map[int]bool) (*models.Proxy, int, error) {
+// that hasn't been tried yet. Returns (proxy, selectorIndex, fromManualPool).
+// The manual flag is captured atomically with the selection (see
+// PoolSelector.selectWithManualFlag), never re-checked afterwards.
+//
+// A manual pool is terminal for the chain: its pinned proxy is the only
+// candidate, and if it is unavailable the error is returned immediately
+// instead of falling through to later pools — manual mode must never
+// silently switch upstreams.
+func (c *PoolChain) pickProxy(ctx context.Context, tried map[int]bool) (*models.Proxy, int, bool, error) {
 	for i, sel := range c.selectors {
+		if sel.IsManual() {
+			p, fromManual, err := sel.selectWithManualFlag(ctx)
+			if err != nil {
+				return nil, i, false, err
+			}
+			if tried[p.ID] {
+				return nil, i, false, fmt.Errorf("pool %d: pinned proxy %d already attempted: %w", sel.poolID, p.ID, ErrManualProxyUnavailable)
+			}
+			return p, i, fromManual, nil
+		}
 		if !sel.HasActive() {
 			continue
 		}
-		// Try up to len(proxies) times to find an untried one in this pool
+		// Try up to len(proxies) times to find an untried one in this pool.
+		// selectWithManualFlag keeps the manual flag atomic with the
+		// pick even if the pool flips mode mid-loop.
 		for attempt := 0; attempt < 10; attempt++ {
-			p, err := sel.Select(ctx)
+			p, fromManual, err := sel.selectWithManualFlag(ctx)
 			if err != nil {
 				break
 			}
 			if !tried[p.ID] {
-				return p, i, nil
+				return p, i, fromManual, nil
 			}
 		}
 	}
-	return nil, -1, fmt.Errorf("no untried proxies available across all pools")
+	return nil, -1, false, fmt.Errorf("no untried proxies available across all pools")
 }
 
 // markFailed records a failure for the proxy and only removes it from its pool's
@@ -128,8 +178,11 @@ func (c *PoolChain) SendWithRetry(
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		selectedProxy, selIdx, err := c.pickProxy(ctx, tried)
+		selectedProxy, selIdx, manual, err := c.pickProxy(ctx, tried)
 		if err != nil {
+			if errors.Is(err, ErrManualNoActiveProxy) || errors.Is(err, ErrManualProxyUnavailable) {
+				return nil, 0, err
+			}
 			return nil, 0, fmt.Errorf("no proxy available: %w", lastErr)
 		}
 		tried[selectedProxy.ID] = true
@@ -145,6 +198,9 @@ func (c *PoolChain) SendWithRetry(
 		if err != nil {
 			// Transport-build failure is a local/config error, not a proxy fault —
 			// do not count it toward eviction (AUD-11).
+			if manual {
+				return nil, selectedProxy.ID, fmt.Errorf("manual proxy %s: failed to create transport: %w", selectedProxy.Address, err)
+			}
 			lastErr = err
 			continue
 		}
@@ -178,6 +234,11 @@ func (c *PoolChain) SendWithRetry(
 			if resp != nil {
 				resp.Body.Close()
 			}
+			if manual {
+				// Genuinely manual: no retry on another proxy, no
+				// fallback pool, no eviction — surface the failure.
+				return nil, selectedProxy.ID, fmt.Errorf("manual proxy %s failed: %w", selectedProxy.Address, err)
+			}
 			lastErr = fmt.Errorf("proxy %s attempt %d: %w", selectedProxy.Address, attempt+1, err)
 			log.Warn("pool chain: proxy failed", "proxy", selectedProxy.Address, "err", err)
 			c.markFailed(selIdx, selectedProxy.ID)
@@ -196,12 +257,14 @@ func (c *PoolChain) SendWithRetry(
 }
 
 // ConnectWithRetry establishes a TCP tunnel (HTTPS CONNECT) through the chain.
+// It returns the tunnel conn, the proxy that supplied it, and that
+// proxy's pool id (the routing scope used for force-disconnect).
 func (c *PoolChain) ConnectWithRetry(
 	host string,
 	ctx context.Context,
 	rotationSettings *models.RotationSettings,
 	log *logger.Logger,
-) (net.Conn, int, error) {
+) (net.Conn, int, int, error) {
 	tried := make(map[int]bool)
 	maxAttempts := c.maxRetry
 	if maxAttempts <= 0 {
@@ -210,9 +273,12 @@ func (c *PoolChain) ConnectWithRetry(
 
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		selectedProxy, selIdx, err := c.pickProxy(ctx, tried)
+		selectedProxy, selIdx, manual, err := c.pickProxy(ctx, tried)
 		if err != nil {
-			return nil, 0, fmt.Errorf("no proxy available: %w", lastErr)
+			if errors.Is(err, ErrManualNoActiveProxy) || errors.Is(err, ErrManualProxyUnavailable) {
+				return nil, 0, 0, err
+			}
+			return nil, 0, 0, fmt.Errorf("no proxy available: %w", lastErr)
 		}
 		tried[selectedProxy.ID] = true
 
@@ -225,18 +291,32 @@ func (c *PoolChain) ConnectWithRetry(
 		// Reuse the existing connectViaProxy logic via a temporary handler
 		conn, err := connectViaProxyStandalone(selectedProxy, host, rotationSettings)
 		if err != nil {
+			if manual {
+				return nil, selectedProxy.ID, 0, fmt.Errorf("manual proxy %s CONNECT failed: %w", selectedProxy.Address, err)
+			}
 			lastErr = fmt.Errorf("CONNECT proxy %s attempt %d: %w", selectedProxy.Address, attempt+1, err)
 			log.Warn("pool chain CONNECT: failed", "proxy", selectedProxy.Address, "err", err)
 			c.markFailed(selIdx, selectedProxy.ID)
 			continue
 		}
 
+		poolID := 0
+		if selIdx >= 0 && selIdx < len(c.selectors) {
+			poolID = c.selectors[selIdx].poolID
+		}
+		// Register at dial success so force-disconnect also catches
+		// tunnels still being established (handler adds the client
+		// conn as a peer after hijack; it also unregisters on return,
+		// which covers this entry).
+		if c.registry != nil {
+			c.registry.Register(poolID, selectedProxy.ID, conn)
+		}
 		c.markSucceeded(selectedProxy.ID)
 		log.Info("pool chain CONNECT: success", "proxy", selectedProxy.Address, "host", host)
-		return conn, selectedProxy.ID, nil
+		return conn, selectedProxy.ID, poolID, nil
 	}
 
-	return nil, 0, fmt.Errorf("all %d CONNECT attempts failed, last: %w", maxAttempts, lastErr)
+	return nil, 0, 0, fmt.Errorf("all %d CONNECT attempts failed, last: %w", maxAttempts, lastErr)
 }
 
 // connectViaProxyStandalone is a standalone version of connectViaProxy (no handler receiver needed).

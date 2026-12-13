@@ -28,6 +28,10 @@ import {
   UpdateProxyUserRequest,
   PoolAlertRule,
   CreatePoolAlertRuleRequest,
+  ManualRoutingState,
+  ManualRoutingResponse,
+  SetRoutingModeRequest,
+  ManualSwitchRequest,
 } from "./types"
 
 // Empty by default → same-origin: the browser calls /api and /ws on whatever
@@ -433,6 +437,46 @@ class ApiClient {
       method: "POST",
       body: JSON.stringify({ url: url ?? "", workers: workers ?? 20 }),
     })
+  }
+
+  // ── Manual Routing ─────────────────────────────────────────────────────
+  async getPoolRouting(poolId: number): Promise<ManualRoutingState> {
+    return this.request(`/api/v1/pools/${poolId}/routing`)
+  }
+
+  async setPoolRoutingMode(
+    poolId: number,
+    req: SetRoutingModeRequest
+  ): Promise<ManualRoutingResponse> {
+    return this.request(`/api/v1/pools/${poolId}/routing/mode`, {
+      method: "PUT",
+      body: JSON.stringify(req),
+    })
+  }
+
+  async nextPoolProxy(poolId: number, req?: ManualSwitchRequest): Promise<ManualRoutingResponse> {
+    return this.request(`/api/v1/pools/${poolId}/routing/next`, {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+    })
+  }
+
+  async previousPoolProxy(poolId: number, req?: ManualSwitchRequest): Promise<ManualRoutingResponse> {
+    return this.request(`/api/v1/pools/${poolId}/routing/previous`, {
+      method: "POST",
+      body: JSON.stringify(req ?? {}),
+    })
+  }
+
+  async selectPoolProxy(poolId: number, req: ManualSwitchRequest): Promise<ManualRoutingResponse> {
+    return this.request(`/api/v1/pools/${poolId}/routing/select`, {
+      method: "POST",
+      body: JSON.stringify(req),
+    })
+  }
+
+  async disconnectPool(poolId: number): Promise<ManualRoutingResponse> {
+    return this.request(`/api/v1/pools/${poolId}/routing/disconnect`, { method: "POST" })
   }
 
   async getHealthCheckJob(poolId: number, jobId: string): Promise<HCJob> {

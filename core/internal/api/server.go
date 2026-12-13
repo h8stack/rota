@@ -28,6 +28,9 @@ import (
 // ProxyServer interface for reloading proxy pool
 type ProxyServer interface {
 	ReloadSettings(ctx context.Context) error
+	// Manual-routing push hooks (see ManualRoutingHandler).
+	RefreshPoolSelectors(ctx context.Context, poolID int) error
+	TerminatePoolConnections(poolID int) int
 }
 
 // Server represents the API server
@@ -62,6 +65,7 @@ type Server struct {
 	sourceHandler        *handlers.SourceHandler
 	poolHandler          *handlers.PoolHandler
 	userHandler          *handlers.UserHandler
+	manualRoutingHandler *handlers.ManualRoutingHandler
 }
 
 // New creates a new API server instance
@@ -150,6 +154,7 @@ func New(cfg *config.Config, log *logger.Logger, db *database.DB) *Server {
 	sourceHandler := handlers.NewSourceHandler(sourceRepo, sourceSvc, log)
 	poolHandler := handlers.NewPoolHandler(poolRepo, poolSvc, log)
 	userHandler := handlers.NewUserHandler(userRepo, poolRepo, log)
+	manualRoutingHandler := handlers.NewManualRoutingHandler(poolRepo, log)
 
 	// Auth rate limiter (per-IP block + global lockout)
 	authRL := newAuthRateLimiter(
@@ -183,7 +188,26 @@ func New(cfg *config.Config, log *logger.Logger, db *database.DB) *Server {
 		sourceHandler:        sourceHandler,
 		poolHandler:          poolHandler,
 		userHandler:          userHandler,
+		manualRoutingHandler: manualRoutingHandler,
 	}
+
+	// Manual-routing push hook: after a committed switch, refresh the
+	// pool's selectors in live chains first (new connections pick the
+	// new upstream), then optionally terminate the pool's tunnels.
+	manualRoutingHandler.SetNotifier(func(ctx context.Context, poolID int, refresh bool, forceDisconnect bool) int {
+		if s.proxyServer == nil {
+			return 0
+		}
+		if refresh {
+			if err := s.proxyServer.RefreshPoolSelectors(ctx, poolID); err != nil {
+				log.Warn("failed to refresh pool selectors after manual switch", "pool_id", poolID, "error", err)
+			}
+		}
+		if forceDisconnect {
+			return s.proxyServer.TerminatePoolConnections(poolID)
+		}
+		return 0
+	})
 
 	// Wire settings reload: when settings are updated via API, reload proxy server & GeoIP service
 	settingsHandler.SetOnUpdate(func(ctx context.Context) {
@@ -357,6 +381,13 @@ func (s *Server) setupRoutes() {
 		r.Delete("/pools/{id}/proxies", s.poolHandler.RemoveProxies)
 		r.Post("/pools/{id}/sync", s.poolHandler.Sync)
 		r.Get("/pools/{id}/export", s.poolHandler.Export)
+		// Manual routing (automatic <-> manual per pool)
+		r.Get("/pools/{id}/routing", s.manualRoutingHandler.GetRouting)
+		r.Put("/pools/{id}/routing/mode", s.manualRoutingHandler.SetMode)
+		r.Post("/pools/{id}/routing/next", s.manualRoutingHandler.NextProxy)
+		r.Post("/pools/{id}/routing/previous", s.manualRoutingHandler.PrevProxy)
+		r.Post("/pools/{id}/routing/select", s.manualRoutingHandler.SelectProxy)
+		r.Post("/pools/{id}/routing/disconnect", s.manualRoutingHandler.Disconnect)
 		r.Post("/pools/{id}/health-check", s.poolHandler.HealthCheck)
 		r.Get("/pools/{id}/health-check/jobs", s.poolHandler.HealthCheckJobs)
 		r.Get("/pools/{id}/health-check/{job_id}", s.poolHandler.HealthCheckStatus)

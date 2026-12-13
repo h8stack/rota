@@ -2,12 +2,25 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"sync"
 
 	"github.com/alpkeskin/rota/core/internal/database"
 	"github.com/alpkeskin/rota/core/internal/models"
+	"github.com/jackc/pgx/v5"
+)
+
+// Manual-mode selection errors. In manual mode a pool never silently
+// falls back to another proxy: these errors surface to the client as a
+// connection error until the operator switches manually.
+var (
+	// ErrManualNoActiveProxy: manual mode is on but nothing is pinned.
+	ErrManualNoActiveProxy = errors.New("manual routing: no active proxy selected")
+	// ErrManualProxyUnavailable: the pinned proxy is not currently
+	// routable (removed from the pool, deleted, or in a failed state).
+	ErrManualProxyUnavailable = errors.New("manual routing: active proxy unavailable")
 )
 
 // PoolSelector selects a proxy from a specific pool using the pool's rotation strategy.
@@ -23,6 +36,11 @@ type PoolSelector struct {
 	rrIdx       int
 	stickIdx    int
 	stickServed int
+
+	// Manual routing state, reloaded from proxy_pools on every Refresh
+	// (and pushed immediately by RefreshPoolSelectors after a switch).
+	routingMode    string
+	manualActiveID *int
 }
 
 // NewPoolSelector creates a PoolSelector for the given pool.
@@ -66,7 +84,26 @@ func (ps *PoolSelector) Refresh(ctx context.Context) error {
 		proxies = append(proxies, &p)
 	}
 
+	// Reload manual routing state so a dashboard/API switch takes
+	// effect here on the next selector refresh at the latest.
+	var mode string
+	var activeID *int
+	err = ps.db.Pool.QueryRow(ctx, `
+		SELECT COALESCE(routing_mode,'automatic'), manual_active_proxy_id
+		FROM proxy_pools WHERE id = $1`, ps.poolID).Scan(&mode, &activeID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Pool was deleted: fall through with automatic/nil so the
+		// (now empty) proxy list below still replaces the stale one
+		// instead of erroring refresh forever on the cached chain.
+		mode = models.RoutingModeAutomatic
+		activeID = nil
+	} else if err != nil {
+		return fmt.Errorf("pool selector routing state: %w", err)
+	}
+
 	ps.mu.Lock()
+	ps.routingMode = mode
+	ps.manualActiveID = activeID
 	ps.proxies = proxies
 	// fix out-of-bounds indices after refresh
 	if ps.rrIdx >= len(proxies) {
@@ -87,20 +124,61 @@ func (ps *PoolSelector) HasActive() bool {
 	return len(ps.proxies) > 0
 }
 
+// IsManual reports whether the pool is currently in manual routing mode.
+func (ps *PoolSelector) IsManual() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.routingMode == models.RoutingModeManual
+}
+
+// ManualActiveID returns a copy of the pinned proxy id, or nil.
+func (ps *PoolSelector) ManualActiveID() *int {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.manualActiveID == nil {
+		return nil
+	}
+	id := *ps.manualActiveID
+	return &id
+}
+
 // Select picks the next proxy according to the pool's rotation method.
-func (ps *PoolSelector) Select(_ context.Context) (*models.Proxy, error) {
+// In manual mode it always returns the pinned proxy — never another
+// one — and errors when there is no usable pinned proxy.
+func (ps *PoolSelector) Select(ctx context.Context) (*models.Proxy, error) {
+	p, _, err := ps.selectWithManualFlag(ctx)
+	return p, err
+}
+
+// selectWithManualFlag is Select plus whether the choice came from
+// manual mode, captured under the same lock acquisition as the
+// selection itself — so a concurrent mode flip cannot make a caller
+// treat an automatic pick as manual (or vice versa).
+func (ps *PoolSelector) selectWithManualFlag(_ context.Context) (*models.Proxy, bool, error) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
+	if ps.routingMode == models.RoutingModeManual {
+		if ps.manualActiveID == nil {
+			return nil, false, fmt.Errorf("pool %d: %w", ps.poolID, ErrManualNoActiveProxy)
+		}
+		for _, p := range ps.proxies {
+			if p.ID == *ps.manualActiveID {
+				return p, true, nil
+			}
+		}
+		return nil, false, fmt.Errorf("pool %d: pinned proxy %d: %w", ps.poolID, *ps.manualActiveID, ErrManualProxyUnavailable)
+	}
+
 	if len(ps.proxies) == 0 {
-		return nil, fmt.Errorf("pool %d has no active proxies", ps.poolID)
+		return nil, false, fmt.Errorf("pool %d has no active proxies", ps.poolID)
 	}
 
 	switch ps.method {
 	case "random":
 		// math/rand/v2: per-goroutine, lock-free; crypto randomness isn't needed
 		// for pool load balancing (matches RandomSelector).
-		return ps.proxies[rand.IntN(len(ps.proxies))], nil
+		return ps.proxies[rand.IntN(len(ps.proxies))], false, nil
 
 	case "stick":
 		p := ps.proxies[ps.stickIdx]
@@ -113,19 +191,25 @@ func (ps *PoolSelector) Select(_ context.Context) (*models.Proxy, error) {
 			ps.stickIdx = (ps.stickIdx + 1) % len(ps.proxies)
 			ps.stickServed = 0
 		}
-		return p, nil
+		return p, false, nil
 
 	default: // roundrobin
 		p := ps.proxies[ps.rrIdx]
 		ps.rrIdx = (ps.rrIdx + 1) % len(ps.proxies)
-		return p, nil
+		return p, false, nil
 	}
 }
 
 // RemoveProxy removes a specific proxy from the in-memory list (called after failure).
+// The pinned proxy of a manual pool is never evicted here: manual mode
+// must keep trying (and failing) on it until the operator switches.
 func (ps *PoolSelector) RemoveProxy(proxyID int) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
+
+	if ps.routingMode == models.RoutingModeManual && ps.manualActiveID != nil && *ps.manualActiveID == proxyID {
+		return
+	}
 
 	filtered := ps.proxies[:0]
 	for _, p := range ps.proxies {

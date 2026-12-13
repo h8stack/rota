@@ -47,6 +47,7 @@ type UserAuthMiddleware struct {
 	db          *database.DB
 	logger      *logger.Logger
 	rotSettings *models.RotationSettings
+	registry    *ConnectionRegistry
 
 	// legacy fallback (original single-user auth)
 	legacy *AuthMiddleware
@@ -213,8 +214,36 @@ func (m *UserAuthMiddleware) buildChain(ctx context.Context, user *models.ProxyU
 	}
 
 	chain := NewPoolChain(m.db, pools, maxRetry, m.logger)
+	chain.SetConnectionRegistry(m.registry)
 	chain.Refresh(ctx)
 	return chain, nil
+}
+
+// SetConnectionRegistry attaches the shared CONNECT-tunnel registry
+// and applies it to already-cached chains.
+func (m *UserAuthMiddleware) SetConnectionRegistry(r *ConnectionRegistry) {
+	m.registry = r
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, entry := range m.cache {
+		entry.chain.SetConnectionRegistry(r)
+	}
+}
+
+// RefreshPool reloads the selector for poolID in every cached per-user
+// chain, so a manual switch is visible to new connections immediately
+// (the periodic refreshLoop would otherwise take up to 30s).
+func (m *UserAuthMiddleware) RefreshPool(ctx context.Context, poolID int) {
+	m.mu.RLock()
+	chains := make([]*PoolChain, 0, len(m.cache))
+	for _, entry := range m.cache {
+		chains = append(chains, entry.chain)
+	}
+	m.mu.RUnlock()
+
+	for _, chain := range chains {
+		chain.RefreshPool(ctx, poolID)
+	}
 }
 
 // hasProxyUsers reports whether any proxy_users are configured, with a 30s TTL

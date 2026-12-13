@@ -27,6 +27,12 @@ type UpstreamProxyHandler struct {
 	tracker         *UsageTracker
 	logger          *logger.Logger
 	removeUnhealthy bool
+	registry        *ConnectionRegistry
+}
+
+// SetConnectionRegistry attaches the shared CONNECT-tunnel registry.
+func (h *UpstreamProxyHandler) SetConnectionRegistry(r *ConnectionRegistry) {
+	h.registry = r
 }
 
 // getSettings returns the current rotation settings under the read lock.
@@ -175,12 +181,12 @@ func (h *UpstreamProxyHandler) HandleConnectRequest(w http.ResponseWriter, r *ht
 
 	// Establish upstream connection (pool-chain or global)
 	var upstreamConn net.Conn
-	var proxyID int
+	var proxyID, poolID int
 	var err error
 
 	reqCtx := r.Context()
 	if chain, ok := reqCtx.Value(UserChainContextKey).(*PoolChain); ok && chain != nil {
-		upstreamConn, proxyID, err = chain.ConnectWithRetry(host, reqCtx, h.getSettings(), h.logger)
+		upstreamConn, proxyID, poolID, err = chain.ConnectWithRetry(host, reqCtx, h.getSettings(), h.logger)
 	} else {
 		upstreamConn, proxyID, err = h.connectThroughProxy(host, reqCtx)
 	}
@@ -210,6 +216,15 @@ func (h *UpstreamProxyHandler) HandleConnectRequest(w http.ResponseWriter, r *ht
 		return
 	}
 	defer clientConn.Close()
+
+	if h.registry != nil {
+		// Register BOTH ends: force-disconnect must shut down the
+		// client fd as well as the upstream fd to unwind the splice
+		// copy (each direction polls a different fd). Scope is the
+		// supplying pool (0 for the global path).
+		h.registry.Register(poolID, proxyID, upstreamConn, clientConn)
+		defer h.registry.Unregister(upstreamConn)
+	}
 
 	// Send 200 Connection Established to the client.
 	if _, err := clientConn.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n")); err != nil {
