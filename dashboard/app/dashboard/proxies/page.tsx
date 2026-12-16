@@ -38,6 +38,7 @@ import { UsageBar } from "@/components/usage-bar"
 import { TagInput } from "@/components/tag-input"
 import { useUrlState } from "@/hooks/use-url-state"
 import { api } from "@/lib/api"
+import { importProxyLines, parseProxyImportText, type ParsedImportLine } from "@/lib/proxy-import"
 import { Proxy } from "@/lib/types"
 import { toast } from "@/lib/toast"
 import { count, ms, percent, relative, formatDateTime } from "@/lib/format"
@@ -59,86 +60,6 @@ const SORTS: { value: string; label: string; sort: string; order: "asc" | "desc"
 ]
 
 const URL_DEFAULTS = { page: "1", q: "", status: "", protocol: "", sort: "created_at", order: "desc" }
-
-// One parsed import line. `address` is always bare host:port with any
-// credentials stripped out into their own fields; `protocol` is null
-// for plain lines (the dialog's protocol then applies at import time).
-interface ParsedImportLine {
-  address: string
-  protocol: Protocol | null
-  username?: string
-  password?: string
-  masked: string
-}
-
-function maskedImportLine(address: string, username?: string, password?: string): string {
-  return [address, username, password ? "***" : undefined].filter(Boolean).join(":")
-}
-
-function validPort(port: string): boolean {
-  if (!/^\d+$/.test(port)) return false
-  const n = Number(port)
-  return n >= 1 && n <= 65535
-}
-
-// Parses one import line. Supported forms:
-//   ip:port
-//   ip:port:username
-//   ip:port:username:password   (password may contain colons)
-//   [ipv6]:port[:username[:password]]
-//   protocol://[username[:password]@]host:port
-// Returns null for lines that do not parse (callers skip them).
-function parseProxyImportLine(raw: string): ParsedImportLine | null {
-  const line = raw.trim()
-  if (!line || line.startsWith("#")) return null
-
-  if (line.includes("://")) {
-    try {
-      const u = new URL(line)
-      const protocol = u.protocol.replace(/:$/, "").toLowerCase()
-      if (!(PROTOCOLS as readonly string[]).includes(protocol)) return null
-      if (!u.hostname || !validPort(u.port)) return null
-      const host = u.hostname.includes(":") ? `[${u.hostname}]` : u.hostname
-      const address = `${host}:${u.port}`
-      const username = u.username ? decodeURIComponent(u.username) : undefined
-      const password = u.password ? decodeURIComponent(u.password) : undefined
-      return { address, protocol: protocol as Protocol, username, password, masked: maskedImportLine(address, username, password) }
-    } catch {
-      return null
-    }
-  }
-
-  let host: string
-  let port: string
-  let rest: string | undefined
-  const bracket = line.match(/^\[([^\]]+)]:(\d+)(?::(.*))?$/)
-  if (bracket) {
-    host = `[${bracket[1]}]`
-    port = bracket[2]
-    rest = bracket[3]
-  } else {
-    const parts = line.split(":")
-    if (parts.length < 2) return null
-    host = parts[0]
-    port = parts[1]
-    rest = parts.length > 2 ? line.slice(host.length + port.length + 2) : undefined
-  }
-  if (!host || /\s/.test(host) || !validPort(port)) return null
-
-  let username: string | undefined
-  let password: string | undefined
-  if (rest) {
-    const ci = rest.indexOf(":")
-    if (ci >= 0) {
-      username = rest.slice(0, ci) || undefined
-      password = rest.slice(ci + 1) || undefined
-    } else {
-      username = rest || undefined
-    }
-  }
-  const address = `${host}:${port}`
-  return { address, protocol: null, username, password, masked: maskedImportLine(address, username, password) }
-}
 
 function ProtocolSelect({
   value,
@@ -435,7 +356,7 @@ function ProxiesPage() {
     const reader = new FileReader()
     reader.onload = (e) => {
       const text = e.target?.result as string
-      const lines = text.split("\n").map(parseProxyImportLine).filter((p): p is ParsedImportLine => p !== null)
+      const lines = parseProxyImportText(text)
       setParsedProxies(lines)
       setImportFile(file)
       if (lines.length === 0) {
@@ -457,48 +378,28 @@ function ProxiesPage() {
   const handleImport = async () => {
     if (parsedProxies.length === 0) return
     setIsImporting(true)
-    setImportProgress({ current: 0, total: parsedProxies.length, success: 0, failed: 0, skipped: 0 })
-    setImportResults([])
-
-    const results: Array<{ address: string; status: string; error?: string }> = []
-    let success = 0
-    let failed = 0
-    let skipped = 0
-
-    for (let i = 0; i < parsedProxies.length; i++) {
-      const parsed = parsedProxies[i]
-      const address = parsed.address
-      try {
-        await api.addProxy({
-          address,
-          // Per-line protocol/credentials win; the dialog fields are
-          // only defaults for lines that don't carry their own.
-          protocol: parsed.protocol ?? importProtocol,
-          username: parsed.username ?? (importUsername || undefined),
-          password: parsed.password ?? (importPassword || undefined),
-        })
-        success++
-        results.push({ address, status: "success" })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Unknown error"
-        if (message.includes("already exists")) {
-          skipped++
-          results.push({ address, status: "skipped", error: "Already exists" })
-        } else {
-          failed++
-          results.push({ address, status: "failed", error: message })
+    try {
+      await importProxyLines(
+        parsedProxies,
+        {
+          protocol: importProtocol,
+          username: importUsername || undefined,
+          password: importPassword || undefined,
+        },
+        (proxy) => api.addProxy(proxy),
+        ({ results, progress }) => {
+          setImportProgress({ ...progress })
+          setImportResults(results)
         }
-      }
-      setImportProgress({ current: i + 1, total: parsedProxies.length, success, failed, skipped })
-      setImportResults([...results])
+      )
+    } finally {
+      setIsImporting(false)
     }
-
-    setIsImporting(false)
     setTimeout(refresh, 500)
   }
 
   const handleImportText = () => {
-    const lines = importText.split("\n").map(parseProxyImportLine).filter((p): p is ParsedImportLine => p !== null)
+    const lines = parseProxyImportText(importText)
     if (lines.length === 0) {
       toast.error("No valid proxy lines found", "Expected ip:port, ip:port:username:password, or protocol://[user:pass@]host:port per line")
       return

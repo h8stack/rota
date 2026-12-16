@@ -7,9 +7,7 @@ import (
 	"math/rand/v2"
 	"sync"
 
-	"github.com/alpkeskin/rota/core/internal/database"
 	"github.com/alpkeskin/rota/core/internal/models"
-	"github.com/jackc/pgx/v5"
 )
 
 // Manual-mode selection errors. In manual mode a pool never silently
@@ -23,101 +21,128 @@ var (
 	ErrManualProxyUnavailable = errors.New("manual routing: active proxy unavailable")
 )
 
-// PoolSelector selects a proxy from a specific pool using the pool's rotation strategy.
-// It keeps in-memory state (round-robin index, stick counters) per pool instance.
+// proxyFailureThreshold is the number of consecutive failures that
+// evicts a proxy from runtime pool routing. The database tracker uses
+// the same threshold for durable proxy status.
+const proxyFailureThreshold = 3
+
+// PoolRoutingLoader is the seam that supplies a pool routing snapshot.
+// *repository.PoolRepository implements it in production; tests inject
+// an in-memory loader without a database.
+type PoolRoutingLoader interface {
+	LoadRoutingSnapshot(ctx context.Context, poolID int) (*models.PoolRoutingSnapshot, error)
+}
+
+// PoolSelector is the routing module for one pool. One instance is shared
+// across every user chain that references the pool, so its snapshot,
+// rotation counters, manual pin and eviction state exist once per pool.
 type PoolSelector struct {
-	db     *database.DB
+	loader PoolRoutingLoader
 	poolID int
+
 	method string // roundrobin | random | stick
 	stick  int    // stick_count
 
 	mu          sync.Mutex
-	proxies     []*models.Proxy
+	snapshot    []*models.Proxy // all active/idle members from the last refresh
+	proxies     []*models.Proxy // selectable subset (snapshot minus evicted)
 	rrIdx       int
 	stickIdx    int
 	stickServed int
 
-	// Manual routing state, reloaded from proxy_pools on every Refresh
-	// (and pushed immediately by RefreshPoolSelectors after a switch).
+	// Manual routing state, reloaded from the pool snapshot on every
+	// Refresh (and pushed immediately after a switch).
 	routingMode    string
 	manualActiveID *int
+	deleted        bool
+
+	// Runtime eviction state is owned here (one state per pool) and
+	// bounded by proxyFailureThreshold. A proxy evicted locally stays out
+	// while its DB row remains active/idle in the snapshot; if the row
+	// leaves active/idle and later returns (e.g. health check recovery),
+	// the eviction is cleared.
+	failStreak map[int]int
+	evicted    map[int]bool
 }
 
-// NewPoolSelector creates a PoolSelector for the given pool.
-func NewPoolSelector(db *database.DB, pool models.ProxyPool) *PoolSelector {
+// NewPoolSelector creates the routing module for one pool.
+func NewPoolSelector(loader PoolRoutingLoader, pool models.ProxyPool) *PoolSelector {
 	return &PoolSelector{
-		db:     db,
-		poolID: pool.ID,
-		method: pool.RotationMethod,
-		stick:  pool.StickCount,
+		loader:      loader,
+		poolID:      pool.ID,
+		method:      pool.RotationMethod,
+		stick:       pool.StickCount,
+		routingMode: models.RoutingModeAutomatic,
+		failStreak:  make(map[int]int),
+		evicted:     make(map[int]bool),
 	}
 }
 
-// Refresh reloads only active/idle proxies that belong to this pool.
+// Refresh reloads the pool snapshot through the loader.
 func (ps *PoolSelector) Refresh(ctx context.Context) error {
-	rows, err := ps.db.Pool.Query(ctx, `
-		SELECT p.id, p.address, p.protocol, p.username, p.password,
-		       p.status, p.requests, p.successful_requests, p.failed_requests,
-		       p.avg_response_time, p.last_check, p.last_error, p.created_at, p.updated_at
-		FROM proxies p
-		JOIN pool_proxies pp ON pp.proxy_id = p.id
-		WHERE pp.pool_id = $1
-		  AND p.status IN ('active', 'idle')
-		ORDER BY p.id
-	`, ps.poolID)
+	if ps.loader == nil {
+		return fmt.Errorf("pool selector refresh: no routing loader for pool %d", ps.poolID)
+	}
+	snapshot, err := ps.loader.LoadRoutingSnapshot(ctx, ps.poolID)
 	if err != nil {
 		return fmt.Errorf("pool selector refresh: %w", err)
 	}
-	defer rows.Close()
-
-	var proxies []*models.Proxy
-	for rows.Next() {
-		var p models.Proxy
-		err := rows.Scan(
-			&p.ID, &p.Address, &p.Protocol, &p.Username, &p.Password,
-			&p.Status, &p.Requests, &p.SuccessfulRequests, &p.FailedRequests,
-			&p.AvgResponseTime, &p.LastCheck, &p.LastError, &p.CreatedAt, &p.UpdatedAt,
-		)
-		if err != nil {
-			return fmt.Errorf("pool selector scan: %w", err)
-		}
-		proxies = append(proxies, &p)
-	}
-
-	// Reload manual routing state so a dashboard/API switch takes
-	// effect here on the next selector refresh at the latest.
-	var mode string
-	var activeID *int
-	err = ps.db.Pool.QueryRow(ctx, `
-		SELECT COALESCE(routing_mode,'automatic'), manual_active_proxy_id
-		FROM proxy_pools WHERE id = $1`, ps.poolID).Scan(&mode, &activeID)
-	if errors.Is(err, pgx.ErrNoRows) {
-		// Pool was deleted: fall through with automatic/nil so the
-		// (now empty) proxy list below still replaces the stale one
-		// instead of erroring refresh forever on the cached chain.
-		mode = models.RoutingModeAutomatic
-		activeID = nil
-	} else if err != nil {
-		return fmt.Errorf("pool selector routing state: %w", err)
-	}
 
 	ps.mu.Lock()
-	ps.routingMode = mode
-	ps.manualActiveID = activeID
+	defer ps.mu.Unlock()
+
+	if ps.evicted == nil {
+		ps.evicted = make(map[int]bool)
+	}
+	if ps.failStreak == nil {
+		ps.failStreak = make(map[int]int)
+	}
+	present := make(map[int]bool, len(snapshot.Proxies))
+	for _, p := range snapshot.Proxies {
+		present[p.ID] = true
+	}
+
+	// A locally evicted proxy that disappeared from active/idle has left
+	// the routable state (health check failed it, removed it, or deleted
+	// it). Clear the local marker so a later DB recovery can re-enter.
+	for id := range ps.evicted {
+		if !present[id] {
+			delete(ps.evicted, id)
+			delete(ps.failStreak, id)
+		}
+	}
+
+	if snapshot.RotationMethod != "" {
+		ps.method = snapshot.RotationMethod
+	}
+	if snapshot.StickCount > 0 {
+		ps.stick = snapshot.StickCount
+	}
+	ps.routingMode = snapshot.RoutingMode
+	ps.manualActiveID = cloneIntPtr(snapshot.ManualActiveProxyID)
+	ps.deleted = snapshot.Deleted
+
+	ps.snapshot = snapshot.Proxies
+	proxies := make([]*models.Proxy, 0, len(snapshot.Proxies))
+	for _, p := range snapshot.Proxies {
+		if !ps.evicted[p.ID] {
+			proxies = append(proxies, p)
+		}
+	}
 	ps.proxies = proxies
+
 	// fix out-of-bounds indices after refresh
-	if ps.rrIdx >= len(proxies) {
+	if ps.rrIdx >= len(ps.proxies) {
 		ps.rrIdx = 0
 	}
-	if ps.stickIdx >= len(proxies) {
+	if ps.stickIdx >= len(ps.proxies) {
 		ps.stickIdx = 0
 		ps.stickServed = 0
 	}
-	ps.mu.Unlock()
 	return nil
 }
 
-// HasActive returns true if the pool currently has at least one active/idle proxy.
+// HasActive returns true if the pool currently has at least one selectable proxy.
 func (ps *PoolSelector) HasActive() bool {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -135,11 +160,14 @@ func (ps *PoolSelector) IsManual() bool {
 func (ps *PoolSelector) ManualActiveID() *int {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
-	if ps.manualActiveID == nil {
-		return nil
-	}
-	id := *ps.manualActiveID
-	return &id
+	return cloneIntPtr(ps.manualActiveID)
+}
+
+// Deleted reports whether the last refresh found the pool row missing.
+func (ps *PoolSelector) Deleted() bool {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return ps.deleted
 }
 
 // Select picks the next proxy according to the pool's rotation method.
@@ -162,6 +190,12 @@ func (ps *PoolSelector) selectWithManualFlag(_ context.Context) (*models.Proxy, 
 		if ps.manualActiveID == nil {
 			return nil, false, fmt.Errorf("pool %d: %w", ps.poolID, ErrManualNoActiveProxy)
 		}
+		for _, p := range ps.snapshot {
+			if p.ID == *ps.manualActiveID {
+				return p, true, nil
+			}
+		}
+		// Tests and pre-refresh selectors may only populate proxies.
 		for _, p := range ps.proxies {
 			if p.ID == *ps.manualActiveID {
 				return p, true, nil
@@ -200,17 +234,41 @@ func (ps *PoolSelector) selectWithManualFlag(_ context.Context) (*models.Proxy, 
 	}
 }
 
-// RemoveProxy removes a specific proxy from the in-memory list (called after failure).
-// The pinned proxy of a manual pool is never evicted here: manual mode
-// must keep trying (and failing) on it until the operator switches.
-func (ps *PoolSelector) RemoveProxy(proxyID int) {
+// RecordFailure records one failed runtime attempt for proxyID. After
+// proxyFailureThreshold consecutive failures the proxy is removed from the
+// selectable list. The pinned proxy of a manual pool is never evicted: manual
+// mode must keep trying (and failing) on it until the operator switches.
+func (ps *PoolSelector) RecordFailure(proxyID int) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 
 	if ps.routingMode == models.RoutingModeManual && ps.manualActiveID != nil && *ps.manualActiveID == proxyID {
 		return
 	}
+	if ps.failStreak == nil {
+		ps.failStreak = make(map[int]int)
+	}
+	if ps.evicted == nil {
+		ps.evicted = make(map[int]bool)
+	}
 
+	ps.failStreak[proxyID]++
+	if ps.failStreak[proxyID] < proxyFailureThreshold {
+		return
+	}
+	delete(ps.failStreak, proxyID)
+	ps.evicted[proxyID] = true
+	ps.removeProxyLocked(proxyID)
+}
+
+// RecordSuccess resets the consecutive-failure counter for a proxy.
+func (ps *PoolSelector) RecordSuccess(proxyID int) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	delete(ps.failStreak, proxyID)
+}
+
+func (ps *PoolSelector) removeProxyLocked(proxyID int) {
 	filtered := ps.proxies[:0]
 	for _, p := range ps.proxies {
 		if p.ID != proxyID {
@@ -234,4 +292,12 @@ func (ps *PoolSelector) RemoveProxy(proxyID int) {
 			ps.stickServed = 0
 		}
 	}
+}
+
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }

@@ -139,8 +139,9 @@ func New(
 	rateLimitMw := NewRateLimitMiddleware(settings.RateLimit)
 
 	// Create user-aware auth middleware (pool-based routing)
-	userAuthMw := NewUserAuthMiddleware(userRepo, poolRepo, db, authMiddleware, &settings.Rotation, log)
+	userAuthMw := NewUserAuthMiddleware(userRepo, poolRepo, authMiddleware, log)
 	userAuthMw.SetConnectionRegistry(registry)
+	userAuthMw.SetOutcomeRecorder(handler.Recorder())
 
 	// Create the proxy router
 	router := &proxyRouter{
@@ -266,11 +267,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	return s.server.Shutdown(ctx)
 }
 
-// RefreshPoolSelectors reloads one pool's selector in every cached
-// per-user chain. Called by the API after a manual-routing switch so
-// new connections use the new pinned upstream immediately. Selector
-// refresh errors are logged by the chain; the database change is
-// already committed and the periodic refresh converges regardless.
+// RefreshPoolSelectors reloads the shared routing module for one pool.
+// Called by the API after a manual-routing switch so new connections use
+// the new pinned upstream immediately. Refresh errors are logged; the
+// database change is already committed and the periodic refresh converges
+// regardless.
 func (s *Server) RefreshPoolSelectors(ctx context.Context, poolID int) error {
 	if s.userAuthMw != nil {
 		s.userAuthMw.RefreshPool(ctx, poolID)

@@ -40,7 +40,7 @@ func TestTerminateScopeUnblocksSplicedTunnel(t *testing.T) {
 	defer serverConn.Close()
 
 	upstreamProxy := &models.Proxy{ID: 11, Address: addr, Protocol: "http", Status: "active"}
-	upstreamConn, err := connectViaHTTPStandalone(upstreamProxy, "example.com:443", 5*time.Second)
+	upstreamConn, err := dialUpstream(upstreamProxy, "example.com:443", 5*time.Second)
 	if err != nil {
 		t.Fatalf("connect via mock upstream: %v", err)
 	}

@@ -3,7 +3,6 @@ package services
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -15,17 +14,15 @@ import (
 	"github.com/gammazero/workerpool"
 )
 
-// PoolService manages proxy pools: auto-sync by geo, health checks, rotation state
+// PoolService manages proxy pools: auto-sync by geo and health checks.
 type PoolService struct {
 	poolRepo  *repository.PoolRepository
 	proxyRepo *repository.ProxyRepository
 	logger    *logger.Logger
 
-	// per-pool rotation state (roundrobin index, stick counters)
+	probe *proxy.ProxyProbe
+
 	mu          sync.Mutex
-	rrIndex     map[int]int       // pool_id -> current roundrobin index
-	stickCur    map[int]int       // pool_id -> current proxy index in stick mode
-	stickCount  map[int]int       // pool_id -> requests served on current proxy
 	lastCronRun map[int]time.Time // pool_id -> last scheduled health-check run
 }
 
@@ -33,15 +30,14 @@ type PoolService struct {
 func NewPoolService(
 	poolRepo *repository.PoolRepository,
 	proxyRepo *repository.ProxyRepository,
+	probe *proxy.ProxyProbe,
 	log *logger.Logger,
 ) *PoolService {
 	return &PoolService{
 		poolRepo:    poolRepo,
 		proxyRepo:   proxyRepo,
 		logger:      log,
-		rrIndex:     make(map[int]int),
-		stickCur:    make(map[int]int),
-		stickCount:  make(map[int]int),
+		probe:       probe,
 		lastCronRun: make(map[int]time.Time),
 	}
 }
@@ -258,82 +254,37 @@ func (ps *PoolService) HealthCheckPool(ctx context.Context, poolID int, checkURL
 	return result, nil
 }
 
-// checkOneProxy performs a single proxy health check against the given URL.
-// Uses a 10 second timeout (enough for alive proxies, fast fail for dead ones).
+// checkOneProxy probes one pool proxy through the shared ProxyProbe.
+// The probe owns transport setup, target URL override, status
+// classification, TLS policy and result persistence through UsageTracker
+// (periodic consecutive-failure accounting).
 func (ps *PoolService) checkOneProxy(ctx context.Context, p *models.Proxy, targetURL string) models.ProxyTestResult {
-	return ps.checkOneProxyTimeout(ctx, p, targetURL, 10*time.Second)
-}
-
-func (ps *PoolService) checkOneProxyTimeout(ctx context.Context, p *models.Proxy, targetURL string, timeout time.Duration) models.ProxyTestResult {
-	start := time.Now()
-	result := models.ProxyTestResult{
-		ID:       p.ID,
-		Address:  p.Address,
-		TestedAt: start,
+	probe := ps.probe
+	if probe == nil {
+		probe = proxy.NewProxyProbe(nil, nil, ps.logger)
 	}
-
-	transport, err := proxy.CreateProxyTransport(p)
+	result, err := probe.Probe(ctx, p, proxy.ProbeOptions{TargetURL: targetURL})
 	if err != nil {
-		result.Status = "failed"
 		msg := err.Error()
-		result.Error = &msg
-		ps.updateProxyStatus(ctx, p.ID, "failed")
-		return result
+		return models.ProxyTestResult{
+			ID:       p.ID,
+			Address:  p.Address,
+			Status:   "failed",
+			Error:    &msg,
+			TestedAt: time.Now(),
+		}
 	}
-
-	// Use a fresh context with per-proxy timeout (don't inherit caller's ctx deadline)
-	proxyCtx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			return http.ErrUseLastResponse // don't follow redirects — just 200-399 is enough
-		},
+	if result == nil {
+		msg := "proxy probe returned no result"
+		return models.ProxyTestResult{
+			ID:       p.ID,
+			Address:  p.Address,
+			Status:   "failed",
+			Error:    &msg,
+			TestedAt: time.Now(),
+		}
 	}
-	req, err := http.NewRequestWithContext(proxyCtx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		result.Status = "failed"
-		msg := err.Error()
-		result.Error = &msg
-		ps.updateProxyStatus(ctx, p.ID, "failed")
-		return result
-	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; Rota/1.0)")
-
-	resp, err := client.Do(req)
-	dur := int(time.Since(start).Milliseconds())
-	if err != nil {
-		result.Status = "failed"
-		msg := err.Error()
-		result.Error = &msg
-		ps.updateProxyStatus(ctx, p.ID, "failed")
-		return result
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
-		result.Status = "active"
-		result.ResponseTime = &dur
-		ps.updateProxyStatus(ctx, p.ID, "active")
-	} else {
-		result.Status = "failed"
-		msg := fmt.Sprintf("HTTP %d", resp.StatusCode)
-		result.Error = &msg
-		ps.updateProxyStatus(ctx, p.ID, "failed")
-	}
-	return result
-}
-
-// updateProxyStatus writes the new status to the DB
-func (ps *PoolService) updateProxyStatus(ctx context.Context, proxyID int, status string) {
-	if _, err := ps.proxyRepo.GetDB().Pool.Exec(ctx,
-		`UPDATE proxies SET status = $1, last_check = NOW(), updated_at = NOW() WHERE id = $2`,
-		status, proxyID); err != nil {
-		ps.logger.Warn("failed to update proxy status",
-			"proxy_id", proxyID, "status", status, "error", err)
-	}
+	return *result
 }
 
 // HealthCheckPoolWithProgress is like HealthCheckPool but calls progressFn after each proxy finishes.
@@ -373,7 +324,7 @@ func (ps *PoolService) HealthCheckPoolWithProgress(
 	for i, pp := range proxies {
 		i, pp := i, pp
 		wp.Submit(func() {
-			res := ps.checkOneProxyTimeout(ctx, pp.ToProxy(), url, 10*time.Second)
+			res := ps.checkOneProxy(ctx, pp.ToProxy(), url)
 			slots[i] = res
 
 			mu.Lock()

@@ -37,6 +37,18 @@ type ProxyPool struct {
 	TagFilters    []string     `json:"tag_filters,omitempty"`
 }
 
+// PoolRoutingSnapshot is the state a pool routing module refreshes from:
+// routable member proxies, rotation strategy, and manual routing state.
+type PoolRoutingSnapshot struct {
+	PoolID              int
+	RotationMethod      string
+	StickCount          int
+	RoutingMode         string
+	ManualActiveProxyID *int
+	Proxies             []*Proxy
+	Deleted             bool
+}
+
 // PoolAlertRule defines a webhook alert for a pool when active proxies drop below threshold
 type PoolAlertRule struct {
 	ID                int        `json:"id"`

@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/alpkeskin/rota/core/internal/database"
 	"github.com/alpkeskin/rota/core/internal/models"
 	"github.com/alpkeskin/rota/core/internal/repository"
 	"github.com/alpkeskin/rota/core/pkg/logger"
@@ -42,12 +41,11 @@ type userEntry struct {
 // If user-based auth is not configured (no proxy_users) and the legacy single-user
 // auth is enabled, it falls through to the original AuthMiddleware behaviour.
 type UserAuthMiddleware struct {
-	userRepo    *repository.UserRepository
-	poolRepo    *repository.PoolRepository
-	db          *database.DB
-	logger      *logger.Logger
-	rotSettings *models.RotationSettings
-	registry    *ConnectionRegistry
+	userRepo *repository.UserRepository
+	poolRepo *repository.PoolRepository
+	logger   *logger.Logger
+	registry *ConnectionRegistry
+	recorder *OutcomeRecorder
 
 	// legacy fallback (original single-user auth)
 	legacy *AuthMiddleware
@@ -55,6 +53,13 @@ type UserAuthMiddleware struct {
 	// cache: username -> userEntry (TTL 60s)
 	mu    sync.RWMutex
 	cache map[string]userEntry
+
+	// One routing module per pool, shared by every user chain that
+	// references the pool. poolLoader is the snapshot seam (the repository
+	// in production, an in-memory loader in tests).
+	poolLoader    PoolRoutingLoader
+	poolMu        sync.Mutex
+	poolSelectors map[int]*PoolSelector
 
 	// usersConfigured caches whether any proxy_users exist (TTL 30s). Used by the
 	// no-credentials path to decide whether an unauthenticated request may pass.
@@ -66,19 +71,17 @@ type UserAuthMiddleware struct {
 func NewUserAuthMiddleware(
 	userRepo *repository.UserRepository,
 	poolRepo *repository.PoolRepository,
-	db *database.DB,
 	legacy *AuthMiddleware,
-	rotSettings *models.RotationSettings,
 	log *logger.Logger,
 ) *UserAuthMiddleware {
 	m := &UserAuthMiddleware{
-		userRepo:    userRepo,
-		poolRepo:    poolRepo,
-		db:          db,
-		legacy:      legacy,
-		rotSettings: rotSettings,
-		logger:      log,
-		cache:       make(map[string]userEntry),
+		userRepo:      userRepo,
+		poolRepo:      poolRepo,
+		legacy:        legacy,
+		logger:        log,
+		cache:         make(map[string]userEntry),
+		poolLoader:    poolRepo,
+		poolSelectors: make(map[int]*PoolSelector),
 	}
 	// background goroutine: refresh all cached chains every 30s
 	go m.refreshLoop()
@@ -213,10 +216,35 @@ func (m *UserAuthMiddleware) buildChain(ctx context.Context, user *models.ProxyU
 		maxRetry = 5
 	}
 
-	chain := NewPoolChain(m.db, pools, maxRetry, m.logger)
+	selectors := make([]*PoolSelector, 0, len(pools))
+	for _, pool := range pools {
+		selectors = append(selectors, m.sharedSelector(ctx, pool))
+	}
+
+	chain := NewPoolChain(selectors, maxRetry, m.logger)
 	chain.SetConnectionRegistry(m.registry)
-	chain.Refresh(ctx)
+	chain.SetOutcomeRecorder(m.recorder)
 	return chain, nil
+}
+
+// sharedSelector returns the single routing module for pool, creating
+// and initially refreshing it on first use.
+func (m *UserAuthMiddleware) sharedSelector(ctx context.Context, pool models.ProxyPool) *PoolSelector {
+	m.poolMu.Lock()
+	defer m.poolMu.Unlock()
+	if selector, ok := m.poolSelectors[pool.ID]; ok {
+		return selector
+	}
+	loader := m.poolLoader
+	if loader == nil {
+		loader = m.poolRepo
+	}
+	selector := NewPoolSelector(loader, pool)
+	if err := selector.Refresh(ctx); err != nil {
+		m.logger.Warn("pool selector initial refresh failed", "pool_id", pool.ID, "error", err)
+	}
+	m.poolSelectors[pool.ID] = selector
+	return selector
 }
 
 // SetConnectionRegistry attaches the shared CONNECT-tunnel registry
@@ -230,19 +258,53 @@ func (m *UserAuthMiddleware) SetConnectionRegistry(r *ConnectionRegistry) {
 	}
 }
 
-// RefreshPool reloads the selector for poolID in every cached per-user
-// chain, so a manual switch is visible to new connections immediately
-// (the periodic refreshLoop would otherwise take up to 30s).
-func (m *UserAuthMiddleware) RefreshPool(ctx context.Context, poolID int) {
+// SetOutcomeRecorder attaches the shared outcome recorder and applies it to
+// already-cached chains.
+func (m *UserAuthMiddleware) SetOutcomeRecorder(r *OutcomeRecorder) {
+	m.recorder = r
 	m.mu.RLock()
-	chains := make([]*PoolChain, 0, len(m.cache))
+	defer m.mu.RUnlock()
 	for _, entry := range m.cache {
-		chains = append(chains, entry.chain)
+		entry.chain.SetOutcomeRecorder(r)
+	}
+}
+
+// pruneDeletedSelectors drops routing modules for deleted pools once no
+// cached user chain references them.
+func (m *UserAuthMiddleware) pruneDeletedSelectors() {
+	m.mu.RLock()
+	referenced := make(map[int]bool)
+	for _, entry := range m.cache {
+		if entry.chain == nil {
+			continue
+		}
+		for _, selector := range entry.chain.selectors {
+			referenced[selector.poolID] = true
+		}
 	}
 	m.mu.RUnlock()
 
-	for _, chain := range chains {
-		chain.RefreshPool(ctx, poolID)
+	m.poolMu.Lock()
+	defer m.poolMu.Unlock()
+	for id, selector := range m.poolSelectors {
+		if selector.Deleted() && !referenced[id] {
+			delete(m.poolSelectors, id)
+		}
+	}
+}
+
+// RefreshPool reloads the one shared routing module for poolID, so a
+// manual switch is visible to new connections immediately (the periodic
+// refreshLoop would otherwise take up to 30s).
+func (m *UserAuthMiddleware) RefreshPool(ctx context.Context, poolID int) {
+	m.poolMu.Lock()
+	selector := m.poolSelectors[poolID]
+	m.poolMu.Unlock()
+	if selector == nil {
+		return
+	}
+	if err := selector.Refresh(ctx); err != nil {
+		m.logger.Warn("pool selector refresh failed", "pool_id", poolID, "error", err)
 	}
 }
 
@@ -271,8 +333,8 @@ func (m *UserAuthMiddleware) hasProxyUsers(ctx context.Context) bool {
 	return has
 }
 
-// refreshLoop periodically refreshes cached chains that are still live and evicts
-// entries whose TTL has expired so the cache can't grow unbounded (AUD-19).
+// refreshLoop evicts expired user cache entries and refreshes each shared
+// pool routing module once (AUD-19).
 func (m *UserAuthMiddleware) refreshLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -280,16 +342,13 @@ func (m *UserAuthMiddleware) refreshLoop() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		now := time.Now()
 
-		// Snapshot live (non-expired) entries; collect expired usernames for eviction.
+		// Collect expired usernames for eviction.
 		m.mu.RLock()
-		live := make([]userEntry, 0, len(m.cache))
 		var expired []string
 		for k, v := range m.cache {
 			if now.After(v.expiresAt) {
 				expired = append(expired, k)
-				continue
 			}
-			live = append(live, v)
 		}
 		m.mu.RUnlock()
 
@@ -305,10 +364,20 @@ func (m *UserAuthMiddleware) refreshLoop() {
 			m.mu.Unlock()
 		}
 
-		// Refresh chains still in use so new proxies become available.
-		for _, entry := range live {
-			entry.chain.Refresh(ctx)
+		// Refresh each shared pool routing module once, regardless of how
+		// many cached user chains reference it.
+		m.poolMu.Lock()
+		selectors := make([]*PoolSelector, 0, len(m.poolSelectors))
+		for _, selector := range m.poolSelectors {
+			selectors = append(selectors, selector)
 		}
+		m.poolMu.Unlock()
+		for _, selector := range selectors {
+			if err := selector.Refresh(ctx); err != nil {
+				m.logger.Warn("pool selector refresh failed", "pool_id", selector.poolID, "error", err)
+			}
+		}
+		m.pruneDeletedSelectors()
 		cancel()
 	}
 }

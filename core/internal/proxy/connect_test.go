@@ -52,7 +52,7 @@ func TestConnectViaHTTPStandalone_Success(t *testing.T) {
 		Protocol: "http",
 	}
 
-	conn, err := connectViaHTTPStandalone(proxy, "example.com:443", 10*time.Second)
+	conn, err := dialUpstream(proxy, "example.com:443", 10*time.Second)
 	if err != nil {
 		t.Fatalf("connectViaHTTPStandalone: %v", err)
 	}
@@ -104,7 +104,7 @@ func TestConnectViaHTTPStandalone_Rejected(t *testing.T) {
 		Protocol: "http",
 	}
 
-	_, err = connectViaHTTPStandalone(proxy, "example.com:443", 10*time.Second)
+	_, err = dialUpstream(proxy, "example.com:443", 10*time.Second)
 	if err == nil {
 		t.Fatal("expected error for rejected CONNECT")
 	}
@@ -158,7 +158,7 @@ func TestConnectViaHTTPStandalone_WithAuth(t *testing.T) {
 		Password: &pass,
 	}
 
-	conn, err := connectViaHTTPStandalone(proxy, "example.com:443", 10*time.Second)
+	conn, err := dialUpstream(proxy, "example.com:443", 10*time.Second)
 	if err != nil {
 		t.Fatalf("expected success with auth, got: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestConnectViaHTTPStandalone_ConnectionRefused(t *testing.T) {
 		Protocol: "http",
 	}
 
-	_, err := connectViaHTTPStandalone(proxy, "example.com:443", 2*time.Second)
+	_, err := dialUpstream(proxy, "example.com:443", 2*time.Second)
 	if err == nil {
 		t.Fatal("expected error for connection refused")
 	}
@@ -185,9 +185,23 @@ func TestConnectViaSocks5_ConnectionRefused(t *testing.T) {
 		Protocol: "socks5",
 	}
 
-	_, err := connectViaSocks5(proxy, "example.com:443")
+	_, err := dialUpstream(proxy, "example.com:443", 10*time.Second)
 	if err == nil {
 		t.Fatal("expected error for unreachable SOCKS5 proxy")
+	}
+}
+
+func TestDialUpstream_SOCKS4RoutesToSocks4(t *testing.T) {
+	proxy := &models.Proxy{
+		Address:  "127.0.0.1:1",
+		Protocol: "socks4",
+	}
+	_, err := dialUpstream(proxy, "example.com:443", 5*time.Second)
+	if err == nil {
+		t.Fatal("expected error for unreachable SOCKS4 proxy")
+	}
+	if !strings.Contains(err.Error(), "socks4") {
+		t.Fatalf("expected SOCKS4 dial error, got: %v", err)
 	}
 }
 
@@ -199,7 +213,7 @@ func TestConnectViaProxyStandalone_UnsupportedProtocol(t *testing.T) {
 	}
 	settings := &models.RotationSettings{Timeout: 5}
 
-	_, err := connectViaProxyStandalone(proxy, "example.com:443", settings)
+	_, err := dialUpstream(proxy, "example.com:443", time.Duration(settings.Timeout)*time.Second)
 	if err == nil {
 		t.Fatal("expected error for unsupported protocol")
 	}
@@ -239,7 +253,7 @@ func TestConnectViaProxyStandalone_RoutesHTTP(t *testing.T) {
 	}
 	settings := &models.RotationSettings{Timeout: 10}
 
-	conn, err := connectViaProxyStandalone(proxy, "example.com:443", settings)
+	conn, err := dialUpstream(proxy, "example.com:443", time.Duration(settings.Timeout)*time.Second)
 	if err != nil {
 		t.Fatalf("expected success: %v", err)
 	}
@@ -285,7 +299,7 @@ func TestConnectViaHTTPStandalone_NoOverRead(t *testing.T) {
 		Protocol: "http",
 	}
 
-	conn, err := connectViaHTTPStandalone(proxy, "example.com:443", 10*time.Second)
+	conn, err := dialUpstream(proxy, "example.com:443", 10*time.Second)
 	if err != nil {
 		t.Fatalf("connectViaHTTPStandalone: %v", err)
 	}
@@ -299,5 +313,17 @@ func TestConnectViaHTTPStandalone_NoOverRead(t *testing.T) {
 	}
 	if string(buf[:n]) != tunnelData {
 		t.Fatalf("tunnel bytes corrupted: got %q, want %q", buf[:n], tunnelData)
+	}
+}
+
+func TestSocks4ProxyURLHandlesCredentials(t *testing.T) {
+	user, pass := "user", "p@ss"
+	both := &models.Proxy{Address: "host:1080", Protocol: "socks4", Username: &user, Password: &pass}
+	if got := socks4ProxyURL(both); got != "socks4://user:p%40ss@host:1080" {
+		t.Fatalf("socks4ProxyURL with both creds = %q", got)
+	}
+	userOnly := &models.Proxy{Address: "host:1080", Protocol: "socks4", Username: &user}
+	if got := socks4ProxyURL(userOnly); got != "socks4://host:1080" {
+		t.Fatalf("socks4ProxyURL with username only = %q, want credentials omitted", got)
 	}
 }

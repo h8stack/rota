@@ -2,11 +2,7 @@ package proxy
 
 import (
 	"context"
-	"crypto/tls"
-	"crypto/x509"
 	"fmt"
-	"net/http"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -23,6 +19,7 @@ type HealthChecker struct {
 	settingsRepo *repository.SettingsRepository
 	tracker      *UsageTracker
 	logger       *logger.Logger
+	probe        *ProxyProbe
 	// settingsMu guards settings, which CheckAllProxies rewrites while worker
 	// goroutines / CheckProxy read it — periodic and API-triggered checks can
 	// otherwise race (AUD-8).
@@ -56,6 +53,7 @@ func NewHealthChecker(
 		settingsRepo: settingsRepo,
 		tracker:      tracker,
 		logger:       log,
+		probe:        NewProxyProbe(settingsRepo, tracker, log),
 	}
 }
 
@@ -63,8 +61,6 @@ func NewHealthChecker(
 // manual test) the result is applied to the proxy status right away; when
 // false (periodic/background) the consecutive-failure accounting applies.
 func (h *HealthChecker) CheckProxy(ctx context.Context, proxy *models.Proxy, immediate bool) (*models.ProxyTestResult, error) {
-	startTime := time.Now()
-
 	// Load settings if not cached (guarded — AUD-8).
 	settings := h.getSettings()
 	if settings == nil {
@@ -76,152 +72,14 @@ func (h *HealthChecker) CheckProxy(ctx context.Context, proxy *models.Proxy, imm
 		h.setSettings(settings)
 	}
 
-	result := &models.ProxyTestResult{
-		ID:       proxy.ID,
-		Address:  proxy.Address,
-		TestedAt: startTime,
+	probe := h.probe
+	if probe == nil {
+		probe = NewProxyProbe(h.settingsRepo, h.tracker, h.logger)
 	}
-
-	// Create HTTP client with proxy
-	transport, err := h.createTransport(proxy)
-	if err != nil {
-		result.Status = "failed"
-		errMsg := fmt.Sprintf("failed to create transport: %v", err)
-		result.Error = &errMsg
-		h.persistCheckResult(ctx, proxy.ID, false, errMsg, int(time.Since(startTime).Milliseconds()), immediate)
-		return result, nil
-	}
-	// Per-check transports are single-use; close their idle connections when
-	// done so they don't linger ~90s each run (AUD-41).
-	defer transport.CloseIdleConnections()
-
-	// StrictTLS (default false) keeps the legacy permissive behavior; when
-	// enabled, real certificate validation catches proxies that intercept TLS
-	// with expired/invalid certs but would otherwise pass the health check.
-	if transport.TLSClientConfig == nil {
-		transport.TLSClientConfig = &tls.Config{}
-	}
-	// Go's defaults: minimum TLS 1.2, tracking future Go releases. The shared
-	// transport pins TLS 1.0 for legacy proxies, so reset it here.
-	transport.TLSClientConfig.MinVersion = 0
-	transport.TLSClientConfig.MaxVersion = 0
-	transport.TLSClientConfig.CipherSuites = nil
-
-	if settings.StrictTLS {
-		transport.TLSClientConfig.InsecureSkipVerify = false
-		transport.TLSClientConfig.VerifyPeerCertificate = nil
-	} else {
-		transport.TLSClientConfig.InsecureSkipVerify = true
-		// This callback allows us to accept even unparseable certificates
-		transport.TLSClientConfig.VerifyPeerCertificate = func(rawCerts [][]byte, verifiedChains [][]*x509.Certificate) error {
-			// Always return nil to accept any certificate, even malformed ones
-			return nil
-		}
-	}
-
-	client := &http.Client{
-		Transport: transport,
-		Timeout:   time.Duration(settings.Timeout) * time.Second,
-	}
-
-	// Create request
-	req, err := http.NewRequestWithContext(ctx, "GET", settings.URL, nil)
-	if err != nil {
-		result.Status = "failed"
-		errMsg := fmt.Sprintf("failed to create request: %v", err)
-		result.Error = &errMsg
-		h.persistCheckResult(ctx, proxy.ID, false, errMsg, int(time.Since(startTime).Milliseconds()), immediate)
-		return result, nil
-	}
-
-	// Add custom headers
-	for _, header := range settings.Headers {
-		parts := strings.SplitN(header, ":", 2)
-		if len(parts) == 2 {
-			key := strings.TrimSpace(parts[0])
-			value := strings.TrimSpace(parts[1])
-			req.Header.Set(key, value)
-		}
-	}
-
-	// Send request
-	resp, err := client.Do(req)
-	duration := int(time.Since(startTime).Milliseconds())
-
-	if err != nil {
-		result.Status = "failed"
-		errMsg := err.Error()
-
-		// Make TLS errors more user-friendly
-		if strings.Contains(errMsg, "x509:") || strings.Contains(errMsg, "tls:") {
-			if settings.StrictTLS {
-				errMsg = fmt.Sprintf("TLS/SSL error: %s", err.Error())
-			} else {
-				errMsg = fmt.Sprintf("TLS/SSL error: %s (Note: Certificate verification is disabled, but proxy may have issues)", err.Error())
-			}
-		} else if strings.Contains(errMsg, "timeout") {
-			errMsg = fmt.Sprintf("Connection timeout after %ds", settings.Timeout)
-		} else if strings.Contains(errMsg, "connection refused") {
-			errMsg = "Connection refused - proxy may be offline"
-		}
-
-		result.Error = &errMsg
-
-		// Record health check failure
-		h.persistCheckResult(ctx, proxy.ID, false, errMsg, duration, immediate)
-
-		return result, nil
-	}
-	defer resp.Body.Close()
-
-	// Check status code
-	if resp.StatusCode != settings.Status {
-		result.Status = "failed"
-		errMsg := fmt.Sprintf("unexpected status code: got %d, expected %d", resp.StatusCode, settings.Status)
-		result.Error = &errMsg
-
-		// Record health check failure
-		h.persistCheckResult(ctx, proxy.ID, false, errMsg, duration, immediate)
-
-		return result, nil
-	}
-
-	// Success!
-	result.Status = "active"
-	result.ResponseTime = &duration
-
-	// Record health check success
-	h.persistCheckResult(ctx, proxy.ID, true, "", duration, immediate)
-
-	return result, nil
-}
-
-// persistCheckResult records a check result in the database asynchronously.
-// Manual tests (immediate) apply the status right away via
-// RecordManualTestResult; periodic checks use the consecutive-failure
-// accounting of RecordHealthCheck. The write runs in its own goroutine with a
-// detached, bounded context so a slow or dead database never blocks the check
-// result; a failed write is logged only.
-func (h *HealthChecker) persistCheckResult(ctx context.Context, proxyID int, success bool, errMsg string, duration int, immediate bool) {
-	go func() {
-		recordCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-
-		var err error
-		if immediate {
-			err = h.tracker.RecordManualTestResult(recordCtx, proxyID, success, errMsg)
-		} else {
-			err = h.tracker.RecordHealthCheck(recordCtx, proxyID, success, duration, errMsg)
-		}
-		if err != nil {
-			h.logger.Error("failed to persist proxy check result",
-				"proxy_id", proxyID,
-				"success", success,
-				"immediate", immediate,
-				"error", err,
-			)
-		}
-	}()
+	return probe.Probe(ctx, proxy, ProbeOptions{
+		Settings:  settings,
+		Immediate: immediate,
+	})
 }
 
 // CheckAllProxies tests all proxies concurrently with periodic
@@ -330,12 +188,6 @@ func (h *HealthChecker) CheckAllProxiesWithProgress(
 	h.logger.Info("health check completed", "proxy_count", len(proxies))
 
 	return results, nil
-}
-
-// createTransport creates an HTTP transport for the proxy
-func (h *HealthChecker) createTransport(p *models.Proxy) (*http.Transport, error) {
-	// Use shared transport creation utility
-	return CreateProxyTransport(p)
 }
 
 // StartPeriodicHealthCheck starts a background health check routine

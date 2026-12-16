@@ -203,7 +203,7 @@ func aggregateRecords(batch []RequestRecord) (order []int, aggs map[int]*proxyAg
 // update. It reproduces updateProxyStats/AUD-17/AUD-38 semantics:
 //   - avg weighted by successful_requests (batched sum == sequential result),
 //   - a success anywhere in the window resets the consecutive-failure count,
-//   - only trailing failures accumulate, marking 'failed' at >= 3.
+//   - only trailing failures accumulate, marking 'failed' at >= proxyFailureThreshold.
 const updateStatsBatchSQL = `
 	UPDATE proxies SET
 		requests = requests + $2,
@@ -381,18 +381,6 @@ func (t *UsageTracker) updateProxyStats(ctx context.Context, record RequestRecor
 		errorMsg,
 	)
 
-	return err
-}
-
-// UpdateProxyStatus updates only the status of a proxy
-func (t *UsageTracker) UpdateProxyStatus(ctx context.Context, proxyID int, status string) error {
-	query := `
-		UPDATE proxies
-		SET status = $1, updated_at = NOW()
-		WHERE id = $2
-	`
-
-	_, err := t.repo.GetDB().Pool.Exec(ctx, query, status, proxyID)
 	return err
 }
 

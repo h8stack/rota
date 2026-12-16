@@ -29,8 +29,11 @@ func newManualTestSelector(poolID int, method string, proxies []*models.Proxy, m
 		poolID:         poolID,
 		method:         method,
 		proxies:        proxies,
+		snapshot:       proxies,
 		routingMode:    mode,
 		manualActiveID: activeID,
+		failStreak:     make(map[int]int),
+		evicted:        make(map[int]bool),
 	}
 }
 
@@ -115,10 +118,12 @@ func TestPoolSelectorManualNotEvicted(t *testing.T) {
 	sel := newManualTestSelector(7, "roundrobin",
 		[]*models.Proxy{testProxy(1, "a:1"), testProxy(2, "b:2")},
 		models.RoutingModeManual, intPtr(1))
-	sel.RemoveProxy(1)
+	for i := 0; i < proxyFailureThreshold; i++ {
+		sel.RecordFailure(1)
+	}
 	p, err := sel.Select(context.Background())
 	if err != nil || p.ID != 1 {
-		t.Fatalf("manual active must survive RemoveProxy: got %+v err %v", p, err)
+		t.Fatalf("manual active must survive runtime failures: got %+v err %v", p, err)
 	}
 }
 
@@ -146,10 +151,9 @@ func TestPoolSelectorAutomaticStillRotates(t *testing.T) {
 
 func testChain(selectors ...*PoolSelector) *PoolChain {
 	return &PoolChain{
-		selectors:  selectors,
-		logger:     logger.New("error"),
-		maxRetry:   5,
-		failCounts: make(map[int]int),
+		selectors: selectors,
+		logger:    logger.New("error"),
+		maxRetry:  5,
 	}
 }
 
@@ -176,14 +180,14 @@ func TestPoolChainManualRetainsUpstream(t *testing.T) {
 
 	// Sequential requests always go to the pinned proxy.
 	for i := 0; i < 20; i++ {
-		resp, id, err := chain.SendWithRetry(proxyRequest(t), context.Background(), settings, logger.New("error"))
+		resp, proxy, err := chain.SendWithRetry(proxyRequest(t), context.Background(), settings, logger.New("error"))
 		if err != nil {
 			t.Fatalf("request %d: %v", i, err)
 		}
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-		if id != 11 || string(body) != "upstream-a" {
-			t.Fatalf("request %d: got proxy %d body %q, want pinned upstream a", i, id, body)
+		if proxy == nil || proxy.ID != 11 || string(body) != "upstream-a" {
+			t.Fatalf("request %d: got proxy %v body %q, want pinned upstream a", i, proxy, body)
 		}
 	}
 
@@ -194,9 +198,9 @@ func TestPoolChainManualRetainsUpstream(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			req, _ := http.NewRequest("GET", "http://example.com/", nil)
-			resp, id, err := chain.SendWithRetry(req, context.Background(), settings, logger.New("error"))
-			if err != nil || id != 11 {
-				t.Errorf("concurrent: got id %d err %v, want 11", id, err)
+			resp, proxy, err := chain.SendWithRetry(req, context.Background(), settings, logger.New("error"))
+			if err != nil || proxy == nil || proxy.ID != 11 {
+				t.Errorf("concurrent: got proxy %v err %v, want 11", proxy, err)
 				return
 			}
 			io.Copy(io.Discard, resp.Body)
@@ -270,14 +274,14 @@ func TestPoolChainAutomaticFallsBack(t *testing.T) {
 	chain := testChain(main, fallback)
 	settings := &models.RotationSettings{Timeout: 5}
 
-	resp, id, err := chain.SendWithRetry(proxyRequest(t), context.Background(), settings, logger.New("error"))
+	resp, proxy, err := chain.SendWithRetry(proxyRequest(t), context.Background(), settings, logger.New("error"))
 	if err != nil {
 		t.Fatalf("automatic fallback should succeed: %v", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if id != 12 || string(body) != "upstream-good" || hitsGood.Load() != 1 {
-		t.Fatalf("got id=%d body=%q hits=%d, want fallback proxy 12", id, body, hitsGood.Load())
+	if proxy == nil || proxy.ID != 12 || string(body) != "upstream-good" || hitsGood.Load() != 1 {
+		t.Fatalf("got proxy=%v body=%q hits=%d, want fallback proxy 12", proxy, body, hitsGood.Load())
 	}
 }
 
@@ -324,12 +328,12 @@ func TestPoolChainConnectManualAndRegistry(t *testing.T) {
 	settings := &models.RotationSettings{Timeout: 5}
 	log := logger.New("error")
 
-	conn, id, poolID, err := chain.ConnectWithRetry("example.com:443", context.Background(), settings, log)
+	conn, proxy, poolID, err := chain.ConnectWithRetry("example.com:443", context.Background(), settings, log)
 	if err != nil {
 		t.Fatalf("CONNECT via pinned proxy: %v", err)
 	}
-	if id != 11 || poolID != 1 {
-		t.Fatalf("CONNECT proxy id=%d pool=%d, want pinned 11 in pool 1", id, poolID)
+	if proxy == nil || proxy.ID != 11 || poolID != 1 {
+		t.Fatalf("CONNECT proxy=%v pool=%d, want pinned 11 in pool 1", proxy, poolID)
 	}
 	// The chain registers the tunnel at dial success (before any
 	// handler hijack), under the supplying pool's scope.
@@ -390,14 +394,14 @@ func TestPoolChainManualFallbackIsTerminal(t *testing.T) {
 		newManualTestSelector(2, "roundrobin", []*models.Proxy{testProxy(21, addrGood)}, models.RoutingModeManual, intPtr(21)),
 		newManualTestSelector(3, "roundrobin", []*models.Proxy{testProxy(31, addrOther)}, models.RoutingModeAutomatic, nil),
 	)
-	resp, id, err := chain.SendWithRetry(proxyRequest(t), context.Background(), settings, log)
+	resp, proxy, err := chain.SendWithRetry(proxyRequest(t), context.Background(), settings, log)
 	if err != nil {
 		t.Fatalf("manual fallback should serve: %v", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
-	if id != 21 || string(body) != "upstream-good" || hitsOther.Load() != 0 {
-		t.Fatalf("got id=%d body=%q otherHits=%d, want manual fallback proxy 21 only", id, body, hitsOther.Load())
+	if proxy == nil || proxy.ID != 21 || string(body) != "upstream-good" || hitsOther.Load() != 0 {
+		t.Fatalf("got proxy=%v body=%q otherHits=%d, want manual fallback proxy 21 only", proxy, body, hitsOther.Load())
 	}
 
 	// Manual fallback pinned proxy is down: fail, do not cascade to
@@ -488,7 +492,7 @@ func TestHandleConnectRegistersTunnelAndTerminates(t *testing.T) {
 type fakeGlobalSelector struct{ p *models.Proxy }
 
 func (f fakeGlobalSelector) Select(_ context.Context) (*models.Proxy, error) { return f.p, nil }
-func (f fakeGlobalSelector) Refresh(_ context.Context) error                  { return nil }
+func (f fakeGlobalSelector) Refresh(_ context.Context) error                 { return nil }
 
 // An authenticated user with no pools resolves to an empty chain; the
 // handler must fall through to the global selector (whole-inventory

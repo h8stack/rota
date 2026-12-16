@@ -122,7 +122,8 @@ func New(cfg *config.Config, log *logger.Logger, db *database.DB) *Server {
 	// 60s timeout and was flapping pool-marked 'failed' proxies back to 'active',
 	// putting dead proxies back into rotation. Pool-level health checks (cron-
 	// scheduled per pool in PoolService) are the single source of truth.
-	poolSvc := services.NewPoolService(poolRepo, proxyRepo, log)
+	probe := proxy.NewProxyProbe(settingsRepo, tracker, log)
+	poolSvc := services.NewPoolService(poolRepo, proxyRepo, probe, log)
 
 	// Initialize handlers
 	authHandler := handlers.NewAuthHandler(settingsRepo, adminRepo, log, jwtSecret, cfg.AdminUser, cfg.AdminPass)

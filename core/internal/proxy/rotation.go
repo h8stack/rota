@@ -280,34 +280,8 @@ func (b *BaseSelector) loadActiveProxiesWithSettings(ctx context.Context, settin
 			return nil, fmt.Errorf("failed to scan proxy: %w", err)
 		}
 
-		// Apply filters if settings provided
-		if settings != nil {
-			// Protocol filter
-			if len(settings.AllowedProtocols) > 0 {
-				allowed := false
-				for _, protocol := range settings.AllowedProtocols {
-					if p.Protocol == protocol {
-						allowed = true
-						break
-					}
-				}
-				if !allowed {
-					continue
-				}
-			}
-
-			// Max response time filter
-			if settings.MaxResponseTime > 0 && p.AvgResponseTime > settings.MaxResponseTime {
-				continue
-			}
-
-			// Min success rate filter
-			if settings.MinSuccessRate > 0 && p.Requests > 0 {
-				successRate := (float64(p.SuccessfulRequests) / float64(p.Requests)) * 100
-				if successRate < settings.MinSuccessRate {
-					continue
-				}
-			}
+		if !proxyMatchesRotationSettings(&p, settings) {
+			continue
 		}
 
 		proxies = append(proxies, &p)
@@ -318,6 +292,37 @@ func (b *BaseSelector) loadActiveProxiesWithSettings(ctx context.Context, settin
 	}
 
 	return proxies, nil
+}
+
+// proxyMatchesRotationSettings applies the global rotation filters
+// (allowed protocols, max response time, min success rate) to one proxy.
+// Global selectors and shared pool routing modules use the same rules.
+func proxyMatchesRotationSettings(p *models.Proxy, settings *models.RotationSettings) bool {
+	if settings == nil {
+		return true
+	}
+	if len(settings.AllowedProtocols) > 0 {
+		allowed := false
+		for _, protocol := range settings.AllowedProtocols {
+			if p.Protocol == protocol {
+				allowed = true
+				break
+			}
+		}
+		if !allowed {
+			return false
+		}
+	}
+	if settings.MaxResponseTime > 0 && p.AvgResponseTime > settings.MaxResponseTime {
+		return false
+	}
+	if settings.MinSuccessRate > 0 && p.Requests > 0 {
+		successRate := (float64(p.SuccessfulRequests) / float64(p.Requests)) * 100
+		if successRate < settings.MinSuccessRate {
+			return false
+		}
+	}
+	return true
 }
 
 // NewProxySelector creates a proxy selector based on settings
